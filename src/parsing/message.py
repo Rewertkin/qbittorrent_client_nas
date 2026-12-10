@@ -40,6 +40,9 @@ NOT_TITLE_SEGMENT_REGEX = re.compile(r'^(?:сезон|сезоны|серии|с
 TITLE_NOISE_REGEX = re.compile(
     r'\s*\((?:(?:TV|ТВ)-?\d*|[^()]*\b(?:сезон\w*|серии|серия|season|episodes?)\b[^()]*)\)', re.IGNORECASE)
 
+# nnmclub: "Эмили в Париже / Emily in Paris (2020) WEB-DLRip [...] (сезон 1, ...)" - год в круглых скобках
+YEAR_PAREN_REGEX = re.compile(r'\(((?:19|20)\d{2})\)')
+
 # kinozal: "Дорогой Санта / Dear Santa / 2024 / ПМ / WEB-DL (1080p)" - год отдельной частью
 YEAR_SEGMENT_REGEX = re.compile(r'^\s*((?:19|20)\d{2})(?:\s*-\s*(?:(?:19|20)\d{2})?)?\s*$')
 
@@ -113,6 +116,9 @@ def find_title_line(message_text: str) -> Optional[str]:
     for line in lines:
         if _split_by_year_segment(line) and not MAGNET_REGEX.search(line):
             return line.strip()
+    for line in lines:
+        if YEAR_PAREN_REGEX.search(line) and not MAGNET_REGEX.search(line):
+            return line.strip()
 
     for i, line in enumerate(lines[:-1]):
         if line.rstrip().endswith(':'):
@@ -179,14 +185,19 @@ def parse_message(message_text: Optional[str]) -> TorrentRequest:
         # rutracker: "Название / Title (Режиссер) [2009, ...]"
         titles = split_titles(title_string[:year_match.start()])
         year = int(year_match.group(1))
-    else:
+    elif _split_by_year_segment(title_string):
         # kinozal: "Название / Title / 2024 / ПМ / WEB-DL (1080p)"
         by_segment = _split_by_year_segment(title_string)
-        if not by_segment:
-            # без года название и сезон определить надежно нельзя: берем всю строку как название
-            return TorrentRequest(magnet=magnet, title=title_string)
         titles = split_titles(' / '.join(by_segment[0]))
         year = by_segment[1]
+    elif YEAR_PAREN_REGEX.search(title_string):
+        # nnmclub: "Название / Title (2020) WEB-DLRip [...] (сезон 1, серии 1-10 из 10)"
+        paren_match = YEAR_PAREN_REGEX.search(title_string)
+        titles = split_titles(title_string[:paren_match.start()])
+        year = int(paren_match.group(1))
+    else:
+        # без года название и сезон определить надежно нельзя: берем всю строку как название
+        return TorrentRequest(magnet=magnet, title=title_string)
 
     season, season_number = find_season(title_string)
     return TorrentRequest(
