@@ -1,16 +1,23 @@
 """Поиск ID в TMDB"""
 import logging
+import re
 from typing import List, Optional
 
 import requests
 
 from ..parsing import TorrentRequest, has_cyrillic, normalize_title
-from .base import FoundTitle, unique
+from .base import FoundTitle, KIND_MOVIE, KIND_TV, TitleReference, unique
 
 logger = logging.getLogger(__name__)
 
 SEARCH_MOVIE_URL = "https://api.themoviedb.org/3/search/movie"
 SEARCH_TV_URL = "https://api.themoviedb.org/3/search/tv"
+DETAILS_URL = "https://api.themoviedb.org/3/{kind}/{id}"
+PAGE_URL = "https://www.themoviedb.org/{kind}/{id}"
+
+# 1583756 | https://www.themoviedb.org/movie/1583756 | .../movie/1583756-nobody | .../tv/82596?language=ru
+ID_ONLY_REGEX = re.compile(r'^\s*(\d+)\s*$')
+TMDB_URL_REGEX = re.compile(r'themoviedb\.org/(?:[a-z]{2}(?:-[A-Z]{2})?/)?(movie|tv)/(\d+)', re.IGNORECASE)
 
 
 class TmdbNotFound(Exception):
@@ -82,6 +89,39 @@ class TmdbProvider:
     def suffix(self, film_id: int) -> str:
         return f'[tmdbid-{film_id}]'
 
+    def url(self, found: FoundTitle) -> str:
+        return PAGE_URL.format(kind=found.kind or KIND_MOVIE, id=found.id)
+
+    def parse_reference(self, text: str) -> Optional[TitleReference]:
+        match = TMDB_URL_REGEX.search(text or '')
+        if match:
+            return TitleReference(id=int(match.group(2)), kind=match.group(1).lower())
+        match = ID_ONLY_REGEX.match(text or '')
+        if match:
+            return TitleReference(id=int(match.group(1)))
+        return None
+
+    def lookup(self, reference: TitleReference, is_series: bool) -> Optional[FoundTitle]:
+        """Фильм/сериал по ID. Если вид не указан ссылкой - сначала тот, что в раздаче, потом другой.
+        Ошибки сети и токена пробрасываются: пользователь должен увидеть, что проверить ID не удалось."""
+        if reference.kind:
+            kinds = [reference.kind]
+        else:
+            kinds = [KIND_TV, KIND_MOVIE] if is_series else [KIND_MOVIE, KIND_TV]
+        headers = {"accept": "application/json", "Authorization": f"Bearer {self._token}"}
+        for kind in kinds:
+            url = DETAILS_URL.format(kind=kind, id=reference.id)
+            logger.info("TMDB запрос: %s", url)
+            response = self._session.get(url, headers=headers, params={"language": "ru-RU"}, timeout=10)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            data = response.json()
+            date = data.get('first_air_date') if kind == KIND_TV else data.get('release_date')
+            return FoundTitle(id=data['id'], year=int(date[:4]) if date else None,
+                              title=data.get('name') if kind == KIND_TV else data.get('title'), kind=kind)
+        return None
+
     def search(self, request: TorrentRequest, title: str, year: Optional[int] = None) -> List[dict]:
         '''Поиск по одному названию. year=None - без фильтра по году'''
         if not title:
@@ -111,7 +151,9 @@ class TmdbProvider:
         return found.id if found else 0
 
     def _found(self, result: dict, request: TorrentRequest) -> FoundTitle:
-        return FoundTitle(id=result['id'], year=_result_year(result, request))
+        title_key = _title_keys(request)[0]
+        return FoundTitle(id=result['id'], year=_result_year(result, request), title=result.get(title_key),
+                          kind=KIND_TV if request.is_series else KIND_MOVIE)
 
     def find(self, request: TorrentRequest) -> Optional[FoundTitle]:
         '''Поиск в TMDB, перебирая все названия из сообщения.

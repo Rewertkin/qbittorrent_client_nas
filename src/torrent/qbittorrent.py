@@ -183,6 +183,17 @@ class QBittorrent:
             return f"Ошибка при добавлении торрента: {self.describe_error(e)}"
         return "Торрент добавлен!"
 
+    # --- исправление ID у загружающегося торрента ------------------------------
+    def progress(self, info_hash: str) -> Optional[float]:
+        """Доля скачанного от 0 до 1; None - торрента нет в клиенте"""
+        info = self._client.torrents_info(torrent_hashes=info_hash)
+        return float(info[0].get('progress', 0)) if info else None
+
+    def current_metadata(self, info_hash: str) -> TorrentMetadata:
+        """Имя и файлы торрента в их текущем виде (с учетом уже переименованной папки)"""
+        files = self._client.torrents_files(info_hash)
+        return self.get_metadata(info_hash, files)
+
     def cancel_wait(self, info_hash: str):
         """Удалить торрент из ожидания, если это торрент бота (с тегом ожидания)"""
         try:

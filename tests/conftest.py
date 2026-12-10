@@ -39,6 +39,7 @@ class FakeNotifier:
     def __init__(self):
         self.sent = []      # (target, text)
         self.offers = []    # (target, message_text, error_text)
+        self.results = []   # (target, DownloadResult)
 
     def send(self, target, text):
         self.sent.append((target, text))
@@ -46,8 +47,9 @@ class FakeNotifier:
     def offer_wait(self, target, message_text, error_text):
         self.offers.append((target, message_text, error_text))
 
-    def send_result(self, target, result, location):
-        self.sent.append((target, f"{result} Папка: {location}"))
+    def send_result(self, target, result):
+        self.results.append((target, result))
+        self.sent.append((target, f"{result.result} Папка: {result.location}"))
 
     @property
     def texts(self):

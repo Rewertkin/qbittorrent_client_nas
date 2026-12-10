@@ -1,15 +1,21 @@
 """Поиск ID в Кинопоиске (api.kinopoisk.dev)"""
 import logging
+import re
 from typing import List, Optional
 
 import requests
 
 from ..parsing import TorrentRequest, has_cyrillic, normalize_title
-from .base import FoundTitle, unique
+from .base import FoundTitle, KIND_MOVIE, KIND_TV, TitleReference, unique
 
 logger = logging.getLogger(__name__)
 
 SEARCH_URL = "https://api.kinopoisk.dev/v1.4/movie/search"
+DETAILS_URL = "https://api.kinopoisk.dev/v1.4/movie/{id}"
+PAGE_URL = "https://www.kinopoisk.ru/{kind}/{id}/"
+
+ID_ONLY_REGEX = re.compile(r'^\s*(\d+)\s*$')
+KP_URL_REGEX = re.compile(r'kinopoisk\.ru/(film|series)/(\d+)', re.IGNORECASE)
 
 
 def pick_kinopoisk(docs: List[dict], request: TorrentRequest) -> Optional[dict]:
@@ -50,6 +56,31 @@ class KinopoiskProvider:
     def suffix(self, film_id: int) -> str:
         return f'kp{film_id}'
 
+    def url(self, found: FoundTitle) -> str:
+        return PAGE_URL.format(kind='series' if found.kind == KIND_TV else 'film', id=found.id)
+
+    def parse_reference(self, text: str) -> Optional[TitleReference]:
+        match = KP_URL_REGEX.search(text or '')
+        if match:
+            return TitleReference(id=int(match.group(2)),
+                                  kind=KIND_TV if match.group(1).lower() == 'series' else KIND_MOVIE)
+        match = ID_ONLY_REGEX.match(text or '')
+        return TitleReference(id=int(match.group(1))) if match else None
+
+    def lookup(self, reference: TitleReference, is_series: bool) -> Optional[FoundTitle]:
+        url = DETAILS_URL.format(id=reference.id)
+        logger.info("Кинопоиск запрос: %s", url)
+        response = self._session.get(url, headers={"accept": "application/json", "X-API-KEY": self._token},
+                                     timeout=10)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        doc = response.json()
+        if not doc.get('id'):
+            return None
+        return FoundTitle(id=doc['id'], year=start_year(doc), title=doc.get('name') or doc.get('alternativeName'),
+                          kind=KIND_TV if doc.get('isSeries') else KIND_MOVIE)
+
     def search(self, title: str) -> List[dict]:
         params = {"page": 1, "limit": 10, "query": title}
         headers = {"accept": "application/json", "X-API-KEY": self._token}
@@ -82,5 +113,7 @@ class KinopoiskProvider:
             if docs:
                 found = pick_kinopoisk(docs, request)
                 if found:
-                    return FoundTitle(id=found['id'], year=start_year(found))
+                    return FoundTitle(id=found['id'], year=start_year(found),
+                                      title=found.get('name') or found.get('alternativeName'),
+                                      kind=KIND_TV if request.is_series else KIND_MOVIE)
         return None

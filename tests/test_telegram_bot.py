@@ -8,7 +8,8 @@ import pytest
 
 from src.app import build, startup_checks, startup_message
 from src.pipeline import ReplyTarget
-from src.telegram_bot import TelegramBot
+from src.pipeline import DownloadResult
+from src.telegram_bot import FIX_TIMEOUT_SECONDS, TelegramBot
 from tests.conftest import USER_ID, make_settings
 
 
@@ -51,7 +52,7 @@ def test_handlers_registered(tg):
     _, bot = tg
     assert bot.register_message_handler.call_args.kwargs["content_types"] == \
         ['text', 'photo', 'video', 'document', 'animation']
-    bot.register_callback_query_handler.assert_called_once()
+    assert bot.register_callback_query_handler.call_count == 2   # "Подождать еще" и "Не тот фильм"
 
 
 def test_message_passed_to_pipeline(tg):
@@ -317,7 +318,8 @@ def test_api_errors_are_not_retried():
 def test_result_path_is_code_so_season_is_not_a_command(status_bot):
     """Без форматирования Telegram делает из "/Season" ссылку-команду"""
     tg_bot, bot, _ = status_bot
-    tg_bot.send_result(T, "Торрент добавлен!", "/mnt/media/Serials/Эмили в Париже (2020) [tmdbid-82596]/Season 04")
+    tg_bot.send_result(T, DownloadResult("Торрент добавлен!",
+                                         "/mnt/media/Serials/Эмили в Париже (2020) [tmdbid-82596]/Season 04"))
     kwargs = bot.send_message.call_args.kwargs
     assert kwargs["parse_mode"] == "HTML"
     assert bot.send_message.call_args.args[1] == (
@@ -326,7 +328,7 @@ def test_result_path_is_code_so_season_is_not_a_command(status_bot):
 
 def test_result_html_escaped(status_bot):
     tg_bot, bot, _ = status_bot
-    tg_bot.send_result(T, "Ошибка <qb>", "/m/Tom & Jerry <1>")
+    tg_bot.send_result(T, DownloadResult("Ошибка <qb>", "/m/Tom & Jerry <1>"))
     assert bot.send_message.call_args.args[1] == "Ошибка &lt;qb&gt;\nПапка: <code>/m/Tom &amp; Jerry &lt;1&gt;</code>"
 
 
@@ -334,5 +336,118 @@ def test_result_edits_status_with_html(status_bot):
     tg_bot, bot, clock = status_bot
     tg_bot.send(T, "Подготавливаем torrent к скачиванию...")
     clock.now = 5
-    tg_bot.send_result(T, "Торрент добавлен!", "/m/Film")
+    tg_bot.send_result(T, DownloadResult("Торрент добавлен!", "/m/Film"))
     assert bot.edit_message_text.call_args.kwargs["parse_mode"] == "HTML"
+
+
+
+# --- найденный фильм и кнопка "Не тот фильм" ---------------------------------
+HASH40 = "4be650426dc1c18284282866217303f20a8ddcc3"
+NOBODY = DownloadResult("Торрент добавлен!", "/m/Маленькие монстры с горы Ланлан (2025) [tmdbid-1583756]",
+                        found_title="Nobody (2025)", found_url="https://www.themoviedb.org/movie/1583756",
+                        fix_hash=HASH40, provider_name="TMDB")
+
+
+def test_result_has_clickable_link_and_fix_button(status_bot):
+    tg_bot, bot, _ = status_bot
+    tg_bot.send_result(T, NOBODY)
+    text = bot.send_message.call_args.args[1]
+    assert 'Найдено: <a href="https://www.themoviedb.org/movie/1583756">Nobody (2025)</a>' in text
+    assert bot.send_message.call_args.kwargs["disable_web_page_preview"] is True
+    button = bot.send_message.call_args.kwargs["reply_markup"].keyboard[0][0]
+    assert button.text == "Не тот фильм"
+    assert button.callback_data == "fix:" + HASH40 and len(button.callback_data.encode()) <= 64
+
+
+def test_result_not_found_offers_to_set_film(status_bot):
+    tg_bot, bot, _ = status_bot
+    tg_bot.send_result(T, DownloadResult("Торрент добавлен!", "/d/Film.2000", fix_hash=HASH40, provider_name="TMDB"))
+    assert "В TMDB не найдено" in bot.send_message.call_args.args[1]
+    assert bot.send_message.call_args.kwargs["reply_markup"].keyboard[0][0].text == "Указать фильм"
+
+
+def test_result_without_fix_has_no_button(status_bot):
+    tg_bot, bot, _ = status_bot
+    tg_bot.send_result(T, DownloadResult("Торрент добавлен!", "/d/pycharm"))
+    assert bot.send_message.call_args.kwargs["reply_markup"] is None
+
+
+@pytest.fixture
+def fix_bot():
+    from src.identify import TmdbProvider
+    bot = MagicMock()
+    counter = iter(range(100, 200))
+    bot.send_message.side_effect = lambda *a, **k: MagicMock(message_id=next(counter))
+    clock = FakeClock()
+    tg_bot = TelegramBot(bot, [USER_ID], wait_minutes=60, executor=SyncExecutor(), clock=clock)
+    pipeline = MagicMock()
+    pipeline.provider = TmdbProvider("t")
+    pipeline.fix_problem.return_value = None
+    pipeline.fix_prompt.return_value = "Пришли ID или ссылку на TMDB"
+    tg_bot.attach(pipeline)
+    return tg_bot, bot, pipeline, clock
+
+
+def press_fix(tg_bot, user=USER_ID):
+    call = MagicMock()
+    call.data = "fix:" + HASH40
+    call.from_user.id = user
+    call.message.chat.id = 1
+    call.message.message_id = 50
+    tg_bot.on_fix_button(call)
+
+
+@pytest.mark.parametrize("reply", [
+    "1304434",
+    "https://www.themoviedb.org/movie/1304434",
+    "https://www.themoviedb.org/movie/1304434-nobody",
+])
+def test_fix_flow_accepts_three_formats(fix_bot, reply):
+    tg_bot, bot, pipeline, _ = fix_bot
+    press_fix(tg_bot)
+    assert bot.send_message.call_args.args[1] == "Пришли ID или ссылку на TMDB"
+    tg_bot.on_message(message(reply))
+    pipeline.fix_id.assert_called_once_with(ReplyTarget(1, 2), HASH40, reply)
+    pipeline.handle_message.assert_not_called()
+    assert tg_bot.pending_fixes == {}
+
+
+def test_fix_refused_for_completed_torrent(fix_bot):
+    tg_bot, bot, pipeline, _ = fix_bot
+    pipeline.fix_problem.return_value = "Торрент уже скачан полностью - ID можно менять только во время загрузки."
+    press_fix(tg_bot)
+    assert "уже скачан" in bot.send_message.call_args.args[1]
+    assert tg_bot.pending_fixes == {}
+
+
+def test_fix_garbage_reply_asks_again(fix_bot):
+    tg_bot, bot, pipeline, _ = fix_bot
+    press_fix(tg_bot)
+    tg_bot.on_message(message("ну этот, с поросенком"))
+    assert bot.send_message.call_args.args[1].startswith("Не понял.")
+    pipeline.fix_id.assert_not_called()
+    assert HASH40 == tg_bot.pending_fixes[USER_ID].info_hash
+
+
+def test_new_torrent_while_waiting_for_id_is_processed_normally(fix_bot):
+    tg_bot, _, pipeline, _ = fix_bot
+    press_fix(tg_bot)
+    tg_bot.on_message(message("Фильм [2000, драма]\nmagnet:?xt=urn:btih:" + "A" * 40))
+    pipeline.handle_message.assert_called_once()
+    pipeline.fix_id.assert_not_called()
+
+
+def test_fix_wait_expires(fix_bot):
+    tg_bot, _, pipeline, clock = fix_bot
+    press_fix(tg_bot)
+    clock.now = FIX_TIMEOUT_SECONDS + 1
+    tg_bot.on_message(message("1304434"))
+    pipeline.fix_id.assert_not_called()
+    pipeline.handle_message.assert_called_once()
+
+
+def test_fix_button_foreign_user(fix_bot):
+    tg_bot, _, pipeline, _ = fix_bot
+    press_fix(tg_bot, user=999)
+    pipeline.fix_problem.assert_not_called()
+    assert tg_bot.pending_fixes == {}

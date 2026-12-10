@@ -1,4 +1,4 @@
-from .base import FoundTitle, IdProvider
+from .base import FoundTitle, IdProvider, KIND_MOVIE, KIND_TV, TitleReference
 from .kinopoisk import KinopoiskProvider
 from .tmdb import TmdbProvider
 
@@ -10,4 +10,4 @@ def create_provider(settings) -> IdProvider:
     return TmdbProvider(settings.tmdb_api)
 
 
-__all__ = ['FoundTitle', 'IdProvider', 'KinopoiskProvider', 'TmdbProvider', 'create_provider']
+__all__ = ['FoundTitle', 'IdProvider', 'KIND_MOVIE', 'KIND_TV', 'TitleReference', 'KinopoiskProvider', 'TmdbProvider', 'create_provider']
