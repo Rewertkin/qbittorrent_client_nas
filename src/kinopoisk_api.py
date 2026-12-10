@@ -6,6 +6,14 @@ from .message_tools import Message_data, has_cyrillic, normalize_title
 
 logger = logging.getLogger(__name__)
 
+# один HTTP-сеанс на все запросы
+session = requests.Session()
+
+
+def is_configured() -> bool:
+    """Задан ли токен Кинопоиска"""
+    return bool(env_keys.KINOPOISK_API)
+
 
 def search_movies_kinopoisk(message_data: Message_data, title=None):
     '''Получить данные через API кинопоиска. Возвращает список найденных фильмов (может быть пустым).'''
@@ -21,7 +29,7 @@ def search_movies_kinopoisk(message_data: Message_data, title=None):
     logger.info("Кинопоиск запрос: %s %s", url, params)
 
     # requests сам экранирует параметры (символы &, #, ? в названии)
-    response = requests.get(url, headers=headers, params=params, timeout=10)
+    response = session.get(url, headers=headers, params=params, timeout=10)
     response.raise_for_status()
     data = response.json()
 

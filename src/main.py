@@ -69,7 +69,15 @@ wait_offers_lock = threading.Lock()
 
 
 def startup_checks():
-    """Проверки при старте: пишем в лог понятную причину, если qBittorrent недоступен"""
+    """Проверки при старте: пишем в лог понятную причину, если что-то не настроено"""
+    search_database = getattr(config, 'search_database', None)
+    if search_database == 'tmdb' and not tmdb.is_configured():
+        logger.error("search_database = tmdb, но не задан TMDB_API - ID фильмов искаться не будут")
+    elif search_database == 'kp' and not kp.is_configured():
+        logger.error("search_database = kp, но не задан KINOPOISK_API - ID фильмов искаться не будут")
+    elif search_database not in ('tmdb', 'kp'):
+        logger.error("search_database = %r, допустимо 'tmdb' или 'kp' - ID фильмов искаться не будут", search_database)
+
     try:
         version = qb.check_connection()
         logger.info("Подключение к qBittorrent: OK, версия %s", version)

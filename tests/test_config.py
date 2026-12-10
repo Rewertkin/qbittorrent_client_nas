@@ -57,3 +57,13 @@ def test_check_connection_without_credentials():
     with patch.object(qb, "QBITTORRENT_USERNAME", None):
         with pytest.raises(qbittorrentapi.LoginFailed):
             qb.check_connection()
+
+
+def test_startup_reports_missing_tmdb_token(caplog):
+    import src.main as main
+    with patch.object(main.tmdb.env_keys, "TMDB_API", None), \
+            patch.object(main.config, "search_database", "tmdb"), \
+            patch.object(qb, "check_connection", return_value="5.0"), \
+            patch.object(qb, "cleanup_stale_waits", return_value=0):
+        main.startup_checks()
+    assert "не задан TMDB_API" in caplog.text
