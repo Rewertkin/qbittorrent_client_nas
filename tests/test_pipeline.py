@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from src.identify import FoundTitle
 from src.pipeline import ALREADY_WAITING_TEXT, Pipeline, ReplyTarget, minutes_text
 from src.torrent.metadata import TorrentMetadata, TorrentFile
 from src.torrent.qbittorrent import describe_error
@@ -28,7 +29,7 @@ def env():
     qb.finish_wait.return_value = "Торрент добавлен!"
     qb.add.return_value = "Торрент добавлен!"
     provider = MagicMock()
-    provider.find_id.return_value = 25927
+    provider.find.return_value = FoundTitle(25927, 1959)
     provider.suffix.side_effect = lambda i: f"[tmdbid-{i}]"
     notifier = FakeNotifier()
     clock = FakeClock()
@@ -69,7 +70,8 @@ def test_fast_path_reuses_torrent(env):
     run(pipeline, clock, (0, 2, 4))
 
     name = "Судьба человека (1959) [tmdbid-25927]"
-    qb.finish_wait.assert_called_once_with(HASH, rename=name, path=f"/mnt/media/Movies/{name}", tags=[])
+    qb.finish_wait.assert_called_once_with(HASH, rename=name, path=f"/mnt/media/Movies/{name}",
+                                           root_folder=None, rename_root_to=None)
     qb.add.assert_not_called()
     assert notifier.texts[-1] == f"Торрент добавлен! Папка: /mnt/media/Movies/{name}"
     assert "Список файлов получен!" not in notifier.texts
@@ -144,8 +146,8 @@ def test_no_id_search_for_non_video(env):
     qb.try_get_files.return_value = FILES
     pipeline.handle_message(TARGET, TEXT)
     run(pipeline, clock, [0])
-    provider.find_id.assert_not_called()
-    assert notifier.texts[-1] == "Торрент добавлен! Папка: /mnt/media/Downloads/Судьба человека (1959)"
+    provider.find.assert_not_called()
+    assert notifier.texts[-1] == "Торрент добавлен! Папка: /mnt/media/Downloads"
 
 
 def test_start_wait_error_reported(env):
@@ -173,3 +175,28 @@ def test_result_and_id_are_logged(env, caplog):
     run(pipeline, clock, [0])
     assert "TMDB: найден ID 25927" in caplog.text
     assert "Итог: Торрент добавлен!" in caplog.text and "/mnt/media/Movies/" in caplog.text
+
+
+
+def test_film_in_folder_renamed_without_tags(env):
+    """Фильм в папке релиза: корневая папка переименовывается, теги для скрипта не ставятся"""
+    pipeline, qb, _, notifier, clock = env
+    qb.get_metadata.return_value = TorrentMetadata("x", [TorrentFile("Sudba.1959.DVD9/film.mkv")])
+    qb.try_get_files.return_value = FILES
+    pipeline.handle_message(TARGET, TEXT)
+    run(pipeline, clock, [0])
+    name = "Судьба человека (1959) [tmdbid-25927]"
+    qb.finish_wait.assert_called_once_with(HASH, rename=name, path="/mnt/media/Movies",
+                                           root_folder="Sudba.1959.DVD9", rename_root_to=name)
+    assert notifier.texts[-1] == f"Торрент добавлен! Папка: /mnt/media/Movies/{name}"
+
+
+def test_no_id_keeps_structure(env):
+    pipeline, qb, provider, notifier, clock = env
+    provider.find.return_value = None
+    qb.get_metadata.return_value = TorrentMetadata("x", [TorrentFile("Sudba.1959.DVD9/film.mkv")])
+    qb.try_get_files.return_value = FILES
+    pipeline.handle_message(TARGET, TEXT)
+    run(pipeline, clock, [0])
+    assert qb.finish_wait.call_args.kwargs["rename_root_to"] is None
+    assert notifier.texts[-1] == "Торрент добавлен! Папка: /mnt/media/Downloads/Sudba.1959.DVD9"

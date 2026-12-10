@@ -9,7 +9,7 @@ import logging
 from dataclasses import dataclass
 from typing import Callable, Optional, Protocol
 
-from .identify import IdProvider
+from .identify import FoundTitle, IdProvider
 from .parsing import TorrentRequest, parse_message
 from .planner import plan_download
 from .settings import Settings
@@ -149,16 +149,17 @@ class Pipeline:
                                  FILES_ERROR_PREFIX + self.qb.describe_error(MetadataTimeout(METADATA_TIMEOUT_TEXT)))
 
     # --- поиск ID и загрузка --------------------------------------------------
-    def find_id_suffix(self, request: TorrentRequest, metadata: TorrentMetadata) -> Optional[str]:
-        """Суффикс с ID для имени папки; None, если это не видео или ID не найден"""
+    def find_title(self, request: TorrentRequest, metadata: TorrentMetadata) -> Optional[FoundTitle]:
+        """Фильм/сериал у поставщика ID; None, если это не видео или ID не найден"""
         if not metadata.has_video:
             return None
-        film_id = self.provider.find_id(request)
-        if film_id > 0:
-            logger.info("%s: найден ID %s для %r (%s)", self.provider.name, film_id, request.title, request.year)
-            return self.provider.suffix(film_id)
-        logger.info("%s: ID не найден для %r (%s)", self.provider.name, request.title, request.year)
-        return None
+        found = self.provider.find(request)
+        if found:
+            logger.info("%s: найден ID %s (год %s) для %r (%s)", self.provider.name, found.id, found.year,
+                        request.title, request.year)
+        else:
+            logger.info("%s: ID не найден для %r (%s)", self.provider.name, request.title, request.year)
+        return found
 
     def download(self, target: ReplyTarget, request: TorrentRequest, metadata: TorrentMetadata,
                  waited_hash: Optional[str] = None):
@@ -169,13 +170,15 @@ class Pipeline:
         self.notifier.send(target, "Подготавливаем torrent к скачиванию...")
 
         s = self.settings
-        plan = plan_download(request, metadata, self.find_id_suffix(request, metadata),
+        found = self.find_title(request, metadata)
+        plan = plan_download(request, metadata, found, self.provider.suffix(found.id) if found else None,
                              s.default_path, s.movies_path, s.serials_path)
 
         if waited_hash:
-            result = self.qb.finish_wait(waited_hash, rename=plan.name, path=plan.path, tags=plan.tags)
+            result = self.qb.finish_wait(waited_hash, rename=plan.name, path=plan.path,
+                                         root_folder=plan.root_folder, rename_root_to=plan.rename_root_to)
         else:
-            result = self.qb.add(request.magnet, rename=plan.name, path=plan.path, tags=plan.tags)
-        folder = plan.path or 'папка qBittorrent по умолчанию'
-        logger.info("Итог: %s Имя: %r, папка: %s, теги: %s", result, plan.name, folder, plan.tags)
-        self.notifier.send(target, f"{result} Папка: {folder}")
+            # торрент добавлен не ботом и уже есть в клиенте - qBittorrent его не добавит повторно
+            result = self.qb.add(request.magnet, rename=plan.name, path=plan.path)
+        logger.info("Итог: %s Имя: %r, файлы: %s", result, plan.name, plan.location)
+        self.notifier.send(target, f"{result} Папка: {plan.location}")

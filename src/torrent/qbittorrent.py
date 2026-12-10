@@ -161,10 +161,16 @@ class QBittorrent:
         return TorrentMetadata.from_qb(info[0].get('name'), files)
 
     def finish_wait(self, info_hash: str, rename: Optional[str] = None, path: Optional[str] = None,
-                    tags: Iterable[str] = ()) -> str:
-        """Превратить торрент из ожидания в обычную загрузку: папка, имя, теги"""
+                    tags: Iterable[str] = (), root_folder: Optional[str] = None,
+                    rename_root_to: Optional[str] = None) -> str:
+        """Превратить торрент из ожидания в обычную загрузку: папка, имя, теги.
+        root_folder -> rename_root_to: переименовать корневую папку торрента (до переноса,
+        чтобы файлы сразу легли под нужным именем)."""
         tags = list(tags)
         try:
+            if root_folder and rename_root_to and root_folder != rename_root_to:
+                self._client.torrents_rename_folder(torrent_hash=info_hash, old_path=root_folder,
+                                                    new_path=rename_root_to)
             if path:
                 self._client.torrents_set_location(location=path, torrent_hashes=info_hash)
             if rename:

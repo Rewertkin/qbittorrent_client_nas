@@ -5,7 +5,7 @@ from typing import List, Optional
 import requests
 
 from ..parsing import TorrentRequest, has_cyrillic, normalize_title
-from .base import unique
+from .base import FoundTitle, unique
 
 logger = logging.getLogger(__name__)
 
@@ -50,21 +50,21 @@ def year_fits(result: dict, request: TorrentRequest) -> bool:
     return abs(result_year - request.year) <= 1
 
 
-def find_confirmed_id(results: List[dict], request: TorrentRequest) -> int:
-    """id результата, название которого совпало с одним из названий из сообщения.
-    Если совпало несколько - предпочитаем точный год, иначе 0 (неоднозначно)."""
+def find_confirmed(results: List[dict], request: TorrentRequest) -> Optional[dict]:
+    """Результат, название которого совпало с одним из названий из сообщения.
+    Если совпало несколько - предпочитаем точный год, иначе None (неоднозначно)."""
     titles = {normalize_title(t) for t in request.titles + [request.title, request.alternative_title] if t}
     keys = _title_keys(request)
     matched = [r for r in results if any(normalize_title(r.get(k)) in titles for k in keys)]
 
-    ids = {r['id'] for r in matched}
-    if len(ids) == 1:
-        return matched[0]['id']
-    if len(ids) > 1:
-        exact = {r['id'] for r in matched if _result_year(r, request) == request.year}
+    by_id = {r['id']: r for r in matched}
+    if len(by_id) == 1:
+        return matched[0]
+    if len(by_id) > 1:
+        exact = {r['id']: r for r in matched if _result_year(r, request) == request.year}
         if len(exact) == 1:
-            return exact.pop()
-    return 0
+            return next(iter(exact.values()))
+    return None
 
 
 class TmdbProvider:
@@ -107,7 +107,14 @@ class TmdbProvider:
         return data['results']
 
     def find_id(self, request: TorrentRequest) -> int:
-        '''ID в TMDB, перебирая все названия из сообщения.
+        found = self.find(request)
+        return found.id if found else 0
+
+    def _found(self, result: dict, request: TorrentRequest) -> FoundTitle:
+        return FoundTitle(id=result['id'], year=_result_year(result, request))
+
+    def find(self, request: TorrentRequest) -> Optional[FoundTitle]:
+        '''Поиск в TMDB, перебирая все названия из сообщения.
 
         1. Поиск с годом из сообщения: принимается только результат с совпавшим названием.
         2. Если не нашли - поиск без года, с допуском по году (год выхода в РФ бывает другим).
@@ -115,12 +122,12 @@ class TmdbProvider:
         '''
         if not self.is_configured():
             logger.error("Не задан TMDB_API - поиск в TMDB невозможен")
-            return 0
+            return None
         if request.year is None:
-            return 0
+            return None
 
         queries = search_query_order(request)
-        fallback_id = 0
+        fallback = None
         try:
             for title in queries:
                 try:
@@ -128,11 +135,11 @@ class TmdbProvider:
                 except TmdbNotFound as e:
                     logger.info(str(e))
                     continue
-                found = find_confirmed_id(results, request)
+                found = find_confirmed(results, request)
                 if found:
-                    return found
-                if not fallback_id and len(results) == 1:
-                    fallback_id = results[0]['id']
+                    return self._found(found, request)
+                if fallback is None and len(results) == 1:
+                    fallback = results[0]
 
             for title in queries:
                 try:
@@ -140,19 +147,20 @@ class TmdbProvider:
                 except TmdbNotFound as e:
                     logger.info(str(e))
                     continue
-                found = find_confirmed_id([r for r in results if year_fits(r, request)], request)
+                found = find_confirmed([r for r in results if year_fits(r, request)], request)
                 if found:
-                    return found
+                    return self._found(found, request)
         except requests.exceptions.HTTPError as e:
             if e.response is not None and e.response.status_code == 401:
                 logger.error("TMDB отклонил токен (401) - проверь TMDB_API")
             else:
                 logger.exception("Ошибка запроса к TMDB")
-            return 0
+            return None
         except requests.exceptions.RequestException:
             logger.exception("Ошибка запроса к TMDB")
-            return 0
+            return None
 
-        if fallback_id:
-            logger.info("Название в TMDB не совпало, взят единственный результат поиска: %s", fallback_id)
-        return fallback_id
+        if fallback is not None:
+            logger.info("Название в TMDB не совпало, взят единственный результат поиска: %s", fallback['id'])
+            return self._found(fallback, request)
+        return None

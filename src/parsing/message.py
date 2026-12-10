@@ -1,7 +1,7 @@
 """Разбор пересланного сообщения с описанием раздачи"""
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 # magnet ссылка: строгий префикс, чтобы слово "magnet" в названии не принималось за ссылку
 MAGNET_REGEX = re.compile(r'magnet:\?[^\s<>"\'`]+', re.IGNORECASE)
@@ -9,11 +9,19 @@ MAGNET_REGEX = re.compile(r'magnet:\?[^\s<>"\'`]+', re.IGNORECASE)
 # год: 4 цифры сразу после '[' в диапазоне 1900-2099 (а не, например, [1080p])
 YEAR_REGEX = re.compile(r'\[((?:19|20)\d{2})\b')
 
+# несколько сезонов в одной раздаче: группы 1 и 2 - первый и последний сезон
+SEASON_RANGE_PATTERNS = [
+    re.compile(r'\bS(\d{1,2})(?:E\d{1,3})?\s*-\s*S?(\d{1,2})\b', re.IGNORECASE),                # S01-S09, S01-09
+    # Сезоны: 1-3 (но не "1 сезон: 1-10 серии" - это диапазон серий)
+    re.compile(r'\b(?:сезоны?|seasons?)\s*:?\s*(\d+)\s*-\s*(\d+)(?!\d)(?!\s*(?:сери|эпизод|episod|из\b))',
+               re.IGNORECASE),
+    re.compile(r'\b(\d+)\s*-\s*(\d+)\s*(?:-?[йе]\s+)?(?:сезон|сезона|сезоны)\b', re.IGNORECASE),  # 1-9 сезоны
+]
 # признаки сериала, по порядку проверки. Группа 1 - номер сезона
 SEASON_PATTERNS = [
     re.compile(r'\bS(\d{1,2})(?:E\d{1,3})?\b', re.IGNORECASE),                       # S02, S02E05
-    re.compile(r'\b(?:сезоны?|seasons?)\s*:?\s*(\d+)', re.IGNORECASE),                  # Сезон: 1, Season 2
     re.compile(r'\b(\d+)\s*(?:-?й\s+)?(?:сезон|сезона|сезоны)\b', re.IGNORECASE),       # 3 сезон, 1-й сезон
+    re.compile(r'\b(?:сезоны?|seasons?)\s*:?\s*(\d+)', re.IGNORECASE),                  # Сезон: 1, Season 2
 ]
 # признаки сериала без номера сезона - считаем первым сезоном:
 # [43 из 43], [64+4 из 64+4], [1-12 из 24], "Серии: 1-10 из 10", [TV], [TV+Special], (ТВ-2)
@@ -44,6 +52,7 @@ class TorrentRequest:
     alternative_title: Optional[str] = None     # обычно английское/оригинальное
     year: Optional[int] = None
     season: Optional[str] = None                # None - фильм
+    season_number: Optional[int] = None         # номер, если в раздаче ровно один известный сезон
     titles: List[str] = field(default_factory=list)  # все названия по порядку из сообщения
 
     def __post_init__(self):
@@ -73,16 +82,25 @@ def normalize_title(text: Optional[str]) -> str:
     return ' '.join(text.split())
 
 
-def find_season(title_string: str) -> Optional[str]:
-    """Номер сезона из строки заголовка; "1", если есть только признаки серий; None для фильма"""
+def find_season(title_string: str) -> Tuple[Optional[str], Optional[int]]:
+    """(сезон, номер единственного сезона) из строки заголовка.
+    - "3 сезон" -> ("3", 3);
+    - "1-9 сезоны" -> ("1", None): несколько сезонов;
+    - только признаки серий ([TV], [64 из 64]) -> ("1", None): номер не известен;
+    - фильм -> (None, None)."""
+    for pattern in SEASON_RANGE_PATTERNS:
+        match = pattern.search(title_string)
+        if match and int(match.group(1)) != int(match.group(2)):
+            return str(int(match.group(1))), None
     for pattern in SEASON_PATTERNS:
         match = pattern.search(title_string)
         if match:
-            return str(int(match.group(1)))
+            number = int(match.group(1))
+            return str(number), number
     for pattern in EPISODES_PATTERNS:
         if pattern.search(title_string):
-            return "1"
-    return None
+            return "1", None
+    return None, None
 
 
 def find_title_line(message_text: str) -> Optional[str]:
@@ -170,11 +188,13 @@ def parse_message(message_text: Optional[str]) -> TorrentRequest:
         titles = split_titles(' / '.join(by_segment[0]))
         year = by_segment[1]
 
+    season, season_number = find_season(title_string)
     return TorrentRequest(
         magnet=magnet,
         title=titles[0] if titles else None,
         alternative_title=choose_alternative_title(titles),
         year=year,
-        season=find_season(title_string),
+        season=season,
+        season_number=season_number,
         titles=titles,
     )
