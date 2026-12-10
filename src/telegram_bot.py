@@ -2,13 +2,20 @@
 
 Сообщения обрабатываются в пуле потоков, поэтому обработчик Telegram сразу
 свободен для следующих сообщений.
+
+На каждое сообщение пользователя бот ведет одно сообщение-статус и редактирует
+его по ходу обработки. Telegram не присылает уведомление об изменении сообщения,
+поэтому если событие случилось позже STATUS_EDIT_WINDOW_SECONDS (истекла минута
+ожидания, закончилось долгое ожидание), бот присылает новое сообщение.
 """
 import logging
 import threading
+import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Dict, Iterable, Optional
+from typing import Callable, Dict, Iterable, Optional, Tuple
 
 import telebot
 from telebot import types
@@ -20,6 +27,8 @@ logger = logging.getLogger(__name__)
 WAIT_CALLBACK_PREFIX = "wait:"
 # пересланный пост с картинкой: текст лежит в подписи (caption)
 CONTENT_TYPES = ['text', 'photo', 'video', 'document', 'animation']
+STATUS_EDIT_WINDOW_SECONDS = 45   # позже - новое сообщение с уведомлением вместо правки
+MAX_TRACKED_STATUSES = 500        # сколько сообщений-статусов помнить
 
 
 @dataclass(frozen=True)
@@ -31,7 +40,8 @@ class WaitOffer:
 
 class TelegramBot:
     def __init__(self, bot: telebot.TeleBot, allowed_users: Iterable[int], wait_minutes: int,
-                 executor: Optional[ThreadPoolExecutor] = None, max_workers: int = 8):
+                 executor: Optional[ThreadPoolExecutor] = None, max_workers: int = 8,
+                 clock: Callable[[], float] = time.monotonic):
         self.bot = bot
         self.allowed_users = set(allowed_users)
         self.wait_minutes = wait_minutes
@@ -40,6 +50,10 @@ class TelegramBot:
         # кнопки "Подождать еще": id кнопки -> данные сообщения. Хранятся в памяти
         self.wait_offers: Dict[str, WaitOffer] = {}
         self._offers_lock = threading.Lock()
+        # сообщение пользователя -> (id сообщения-статуса, когда отправлено)
+        self._statuses: "OrderedDict[ReplyTarget, Tuple[int, float]]" = OrderedDict()
+        self._status_lock = threading.Lock()
+        self._clock = clock
 
         bot.register_message_handler(self.on_message, content_types=CONTENT_TYPES, func=lambda m: True)
         bot.register_callback_query_handler(
@@ -50,13 +64,41 @@ class TelegramBot:
 
     # --- Notifier ------------------------------------------------------------
     def send(self, target: ReplyTarget, text: str, reply_markup=None):
-        """Ответить на сообщение пользователя, не роняя обработку при ошибке Telegram API"""
+        """Показать пользователю текст: правкой сообщения-статуса или новым сообщением.
+        Ошибки Telegram API логируются и не роняют обработку."""
+        with self._status_lock:
+            status = self._statuses.get(target)
+        if status and self._clock() - status[1] <= STATUS_EDIT_WINDOW_SECONDS:
+            if self._edit(target, status[0], text, reply_markup):
+                return
+        self._send_new(target, text, reply_markup)
+
+    def _edit(self, target: ReplyTarget, message_id: int, text: str, reply_markup) -> bool:
         try:
-            self.bot.send_message(target.chat_id, text, reply_markup=reply_markup,
-                                  reply_parameters=types.ReplyParameters(message_id=target.message_id,
-                                                                         allow_sending_without_reply=True))
+            self.bot.edit_message_text(text, chat_id=target.chat_id, message_id=message_id,
+                                       reply_markup=reply_markup)
+            return True
+        except telebot.apihelper.ApiTelegramException as e:
+            if 'message is not modified' in str(e):
+                return True
+            logger.warning("Не удалось изменить сообщение-статус, отправляю новое: %s", e)
+            return False
+
+    def _send_new(self, target: ReplyTarget, text: str, reply_markup):
+        try:
+            sent = self.bot.send_message(target.chat_id, text, reply_markup=reply_markup,
+                                         reply_parameters=types.ReplyParameters(message_id=target.message_id,
+                                                                                allow_sending_without_reply=True))
         except telebot.apihelper.ApiTelegramException:
             logger.exception("Ошибка при отправке сообщения в Telegram")
+            return
+        message_id = getattr(sent, 'message_id', None)
+        if isinstance(message_id, int):
+            with self._status_lock:
+                self._statuses[target] = (message_id, self._clock())
+                self._statuses.move_to_end(target)
+                while len(self._statuses) > MAX_TRACKED_STATUSES:
+                    self._statuses.popitem(last=False)
 
     def offer_wait(self, target: ReplyTarget, message_text: str, error_text: str):
         """Сообщение об ошибке получения файлов с кнопкой "Подождать еще N минут" """

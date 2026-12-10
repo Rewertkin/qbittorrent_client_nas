@@ -4,9 +4,31 @@ services:
     container_name: qbitt_telegram_bot
     restart: unless-stopped
     environment:
+      # обязательные секреты - задаются в Portainer (Environment variables)
       - TG_BOT_TOKEN=${TG_BOT_TOKEN}
-      - KINOPOISK_API=${KINOPOISK_API}
+      - ALLOWED_USERS=${ALLOWED_USERS}
       - QB_USER=${QB_USER}
       - QB_PASSWORD=${QB_PASSWORD}
       - TMDB_API=${TMDB_API}
-      - ALLOWED_USERS=${ALLOWED_USERS}
+      - KINOPOISK_API=${KINOPOISK_API:-}
+      # необязательные: если переменная не задана в Portainer, берется значение из config.json
+      - QB_HOST=${QB_HOST:-}
+      - QB_PORT=${QB_PORT:-}
+      - DEFAULT_PATH=${DEFAULT_PATH:-}
+      - MOVIES_PATH=${MOVIES_PATH:-}
+      - SERIALS_PATH=${SERIALS_PATH:-}
+      - SEARCH_DATABASE=${SEARCH_DATABASE:-}
+      - METADATA_WAIT_MINUTES=${METADATA_WAIT_MINUTES:-}
+      - MAX_WORKERS=${MAX_WORKERS:-}
+    volumes:
+      # app.log сохраняется между пересборками контейнера
+      - bot-logs:/app/logs
+    logging:
+      # ограничение логов Docker, чтобы не заполнить диск NAS
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  bot-logs:

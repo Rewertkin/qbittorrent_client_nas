@@ -10,6 +10,10 @@ venv/
 .git/
 .gitignore
 .dockerignore
+.pytest_cache/
 Dockerfile
 docker-compose.yml
+tests/
+requirements-dev.txt
 *.log
+logs/
