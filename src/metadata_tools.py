@@ -93,7 +93,11 @@ class Metadata:
 
     @classmethod
     def prepare_from_magnet(cls, magnet) -> 'Metadata':
-        data = get_metadata_api(magnet)
+        return cls.from_data(get_metadata_api(magnet))
+
+    @classmethod
+    def from_data(cls, data) -> 'Metadata':
+        """Создать из словаря данных торрента (формат get_metadata_api)"""
         if not data or 'data' not in data:
             raise MetadataError("Не удалось получить метаданные торрента")
         return cls(
