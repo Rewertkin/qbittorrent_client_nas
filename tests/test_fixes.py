@@ -33,7 +33,6 @@ def make_client(existing):
     client = MagicMock()
     client.torrents_info.return_value = [{"name": "Film"}] if existing else []
     client.torrents_files.return_value = [{"name": "Film/film.mkv", "size": 1}]
-    client.torrents_trackers.return_value = []
     if not existing:
         # после добавления торрент появляется в клиенте
         client.torrents_info.side_effect = [[], [{"name": "Film"}]]

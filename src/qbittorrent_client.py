@@ -117,15 +117,11 @@ def _wait_files(info_hash):
 
 
 def build_torrent_info(info_hash, magnet_link, files):
-    """Собрать данные торрента в формате, который ожидает metadata_tools"""
+    """Собрать данные торрента в формате, который ожидает metadata_tools (имя и файлы)"""
     main_info_list = client.torrents_info(torrent_hashes=info_hash)
     if not main_info_list:
         raise GetInfoFromMagnet("Не удалось получить информацию о торренте")
     main_info = main_info_list[0]
-
-    # Список трекеров (announce)
-    trackers = client.torrents_trackers(info_hash)
-    announce_list = [t['url'] for t in trackers if t['url'].startswith('http')]
 
     # Список файлов с нужной структурой
     files_list = [{
@@ -136,13 +132,8 @@ def build_torrent_info(info_hash, magnet_link, files):
 
     return {
         "data": {
-            "announce": announce_list,
             "files": files_list,
-            "infoHash": info_hash,
-            "magnetURI": magnet_link,
             "name": main_info.get('name'),
-            "peers": main_info.get('num_incomplete', 0),
-            "seeds": main_info.get('num_seeds', 0),
         }
     }
 

@@ -5,6 +5,5 @@
     "movies_path": "/mnt/media/Movies",
     "serials_path": "/mnt/media/Serials",
     "search_database": "tmdb",
-    "metadata_service": "qb",
     "metadata_wait_minutes": 60
 }

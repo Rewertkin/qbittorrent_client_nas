@@ -1,10 +1,8 @@
 from dataclasses import dataclass
 import logging
 import os
-import requests
 from typing import Optional
 from .message_tools import correct_forbidden_characters, Message_data
-from .config_data import config
 from .qbittorrent_client import get_info_from_magnet_by_qb
 
 logger = logging.getLogger(__name__)
@@ -15,27 +13,9 @@ class MetadataError(Exception):
     pass
 
 
-def get_metadata_api(magnet = None):
-    """получить метаданные по магнет ссылке"""
-    try:
-        source = config.metadata_service
-    except AttributeError: #по умолчанию, если нет конфига, внешний вызываем
-        source = 'external'
-    
-    if source == 'qb':
-        return get_info_from_magnet_by_qb(magnet)
-    elif source == 'external':
-        if magnet is None:
-            return
-        url = 'https://torrentmeta.fly.dev/'
-        data_url = {
-        'query' : magnet
-        }
-        response = requests.post(url, data=data_url, timeout=10)
-        response.raise_for_status()
-        return response.json()
-    else:
-        return
+def get_metadata_api(magnet):
+    """Получить метаданные по магнет ссылке через qBittorrent"""
+    return get_info_from_magnet_by_qb(magnet)
 
 def is_file_in_directory(data):
     """Проверяет, указана ли папка на верхнем уровне в торренте"""
@@ -97,7 +77,7 @@ class Metadata:
 
     @classmethod
     def from_data(cls, data) -> 'Metadata':
-        """Создать из словаря данных торрента (формат get_metadata_api)"""
+        """Создать из словаря данных торрента: {"data": {"name": ..., "files": [...]}}"""
         if not data or 'data' not in data:
             raise MetadataError("Не удалось получить метаданные торрента")
         return cls(
