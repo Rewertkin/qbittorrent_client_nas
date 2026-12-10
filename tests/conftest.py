@@ -46,6 +46,9 @@ class FakeNotifier:
     def offer_wait(self, target, message_text, error_text):
         self.offers.append((target, message_text, error_text))
 
+    def send_result(self, target, result, location):
+        self.sent.append((target, f"{result} Папка: {location}"))
+
     @property
     def texts(self):
         return [text for _, text in self.sent]
