@@ -53,6 +53,7 @@ def test_waiter_keeps_waiting_until_files_appear():
 
     files = [{"name": "a.mkv", "size": 1}]
     with patch.object(qb, "try_get_files", return_value=files):
+        clock.now += 60
         waiter.tick()
     assert submitted == [(on_ready, (req, files))]
     assert not waiter.is_waiting(HASH)
@@ -180,11 +181,18 @@ def press(bot, callback_data):
 
 
 def test_timeout_shows_wait_button(bot_env):
-    bot, _ = bot_env
+    """Сообщение -> минута без списка файлов -> сообщение с кнопкой"""
+    bot, waiter = bot_env
     target = main.ReplyTarget(1, 2)
-    with patch.object(main.Metadata, "prepare_from_magnet",
-                      side_effect=qb.MetadataTimeout("Не удалось получить информацию о файлах")):
+    with patch.object(qb, "start_metadata_wait", return_value=(HASH, True)), \
+            patch.object(qb, "try_get_files", return_value=None), \
+            patch.object(qb, "cancel_metadata_wait") as cancel:
         main.process_message(target, TEXT)
+        assert waiter.is_waiting(HASH)
+        for second in range(0, 61, 2):
+            waiter._clock.now = second
+            waiter.tick()
+    cancel.assert_called_once_with(HASH)
 
     assert sent_texts(bot)[-1] == ("Не удалось получить список файлов торрента: "
                                    "Не удалось получить информацию о файлах")
@@ -324,3 +332,58 @@ def test_caption_of_media_post_is_processed():
         message.caption = TEXT
         main.echo_all(message)
     assert process.call_args.args[1] == TEXT
+
+
+
+# --- первая минута: торрент не пересоздается --------------------------------
+def test_fast_path_reuses_torrent_without_re_adding(bot_env):
+    """Список файлов пришел в первую минуту: тот же торрент перемещается, повторного добавления нет"""
+    bot, waiter = bot_env
+    data = {"data": {"name": "Sudba", "files": [{"name": "film.mkv", "path": "film.mkv", "size": 1}]}}
+    with patch.object(qb, "start_metadata_wait", return_value=(HASH, True)) as start, \
+            patch.object(qb, "try_get_files", side_effect=[None, None, [{"name": "film.mkv"}]]), \
+            patch.object(qb, "build_torrent_info", return_value=data), \
+            patch.object(main.tmdb, "get_id_tmdb", return_value=0), \
+            patch.object(qb, "finish_metadata_wait", return_value="Торрент добавлен!") as finish, \
+            patch.object(qb, "add_torrent_from_magnet") as add:
+        main.process_message(main.ReplyTarget(1, 2), TEXT)
+        for second in (0, 2, 4):
+            waiter._clock.now = second
+            waiter.tick()
+
+    start.assert_called_once_with(MAGNET)
+    finish.assert_called_once()
+    add.assert_not_called()
+    assert "Список файлов получен!" not in sent_texts(bot)  # в первую минуту без лишнего сообщения
+
+
+def test_fast_check_interval_is_short(bot_env):
+    bot, waiter = bot_env
+    with patch.object(qb, "start_metadata_wait", return_value=(HASH, True)), \
+            patch.object(qb, "try_get_files", return_value=None) as check:
+        main.process_message(main.ReplyTarget(1, 2), TEXT)
+        for second in range(0, 11):
+            waiter._clock.now = second
+            waiter.tick()
+    assert check.call_count == 6  # 0, 2, 4, 6, 8, 10
+
+
+def test_same_magnet_twice_while_waiting(bot_env):
+    bot, waiter = bot_env
+    with patch.object(qb, "start_metadata_wait", return_value=(HASH, True)) as start:
+        main.process_message(main.ReplyTarget(1, 2), TEXT)
+        main.process_message(main.ReplyTarget(1, 3), TEXT)
+    start.assert_called_once()
+    assert sent_texts(bot)[-1] == "Этот торрент уже ожидает список файлов."
+
+
+def test_message_processing_does_not_wait_for_metadata(bot_env):
+    """process_message возвращается сразу после добавления торрента, не дожидаясь файлов"""
+    bot, waiter = bot_env
+    with patch.object(qb, "start_metadata_wait", return_value=(HASH, True)), \
+            patch.object(qb, "try_get_files") as check:
+        started = time.monotonic()
+        main.process_message(main.ReplyTarget(1, 2), TEXT)
+        elapsed = time.monotonic() - started
+    check.assert_not_called()
+    assert elapsed < 0.5

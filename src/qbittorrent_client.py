@@ -2,7 +2,7 @@ import base64
 import logging
 import os
 import re
-import time
+import threading
 
 import qbittorrentapi
 
@@ -21,7 +21,10 @@ class MetadataTimeout(GetInfoFromMagnet):
     pass
 
 
-# Тег временных торрентов, которые бот держит в qBittorrent, пока ждет список файлов.
+METADATA_TIMEOUT_TEXT = "Не удалось получить информацию о файлах"
+
+
+# Тег торрентов, которые бот добавил и для которых ждет список файлов.
 # Бот удаляет и меняет только торренты с этим тегом.
 WAIT_TAG = "bot-waiting-metadata"
 
@@ -31,16 +34,33 @@ QBITTORRENT_PORT = config.port
 QBITTORRENT_USERNAME = env_keys.QB_USER
 QBITTORRENT_PASSWORD = env_keys.QB_PASSWORD
 
+class _LockedClient:
+    """Клиент qBittorrent, к которому методы вызываются по одному.
+    Клиентом пользуются сразу несколько потоков (обработка сообщений и фоновое ожидание),
+    а requests.Session и повторный вход в qBittorrent не рассчитаны на одновременные вызовы."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._lock = threading.RLock()
+
+    def __getattr__(self, name):
+        attr = getattr(self._inner, name)
+        if not callable(attr):
+            return attr
+
+        def locked(*args, **kwargs):
+            with self._lock:
+                return attr(*args, **kwargs)
+        return locked
+
+
 # Клиент не подключается к qBittorrent при создании, только при первом запросе
-client = qbittorrentapi.Client(
+client = _LockedClient(qbittorrentapi.Client(
     host=QBITTORRENT_HOST,
     port=QBITTORRENT_PORT,
     username=QBITTORRENT_USERNAME,
     password=QBITTORRENT_PASSWORD,
-)
-
-METADATA_MAX_RETRIES = 30  # ждем до 60 секунд (30 * 2)
-METADATA_RETRY_DELAY = 2
+))
 
 
 def describe_error(e: Exception) -> str:
@@ -101,21 +121,6 @@ def add_torrent_from_magnet(magnet, rename=None, path=None, tags_add=None):
     return "Торрент добавлен!"
 
 
-def _wait_files(info_hash):
-    """Ждем, пока qBittorrent получит метаданные и список файлов"""
-    for _ in range(METADATA_MAX_RETRIES):
-        try:
-            files = client.torrents_files(info_hash)
-        except qbittorrentapi.NotFound404Error:
-            # torrents_add возвращает "Ok." раньше, чем торрент появится в клиенте,
-            # поэтому первые запросы могут получить 404 - просто ждем дальше
-            files = None
-        if files:
-            return files
-        time.sleep(METADATA_RETRY_DELAY)
-    raise MetadataTimeout("Не удалось получить информацию о файлах")
-
-
 def build_torrent_info(info_hash, magnet_link, files):
     """Собрать данные торрента в формате, который ожидает metadata_tools (имя и файлы)"""
     main_info_list = client.torrents_info(torrent_hashes=info_hash)
@@ -138,31 +143,10 @@ def build_torrent_info(info_hash, magnet_link, files):
     }
 
 
-def get_info_from_magnet_by_qb(magnet_link):
-    info_hash = get_info_hash(magnet_link)
-
-    # Если торрент уже есть в клиенте, используем его и ни в коем случае не удаляем
-    already_exists = bool(client.torrents_info(torrent_hashes=info_hash))
-    added_by_us = False
-
-    try:
-        if not already_exists:
-            client.torrents_add(urls=magnet_link)
-            added_by_us = True
-
-        files = _wait_files(info_hash)
-        return build_torrent_info(info_hash, magnet_link, files)
-
-    finally:
-        # Удаляем только тот торрент, который сами добавили для получения метаданных
-        if added_by_us:
-            try:
-                client.torrents_delete(delete_files=True, torrent_hashes=info_hash)
-            except Exception:
-                logger.exception("Не удалось удалить временный торрент %s", info_hash)
-
-
-# --- долгое ожидание списка файлов (кнопка "Подождать еще") ------------------
+# --- получение списка файлов ------------------------------------------------
+# Торрент добавляется один раз с тегом ожидания. Когда qBittorrent получил список файлов,
+# этот же торрент перемещается в нужную папку - без удаления и повторного добавления,
+# поэтому метаданные не скачиваются второй раз.
 
 def _has_wait_tag(info_hash) -> bool:
     info = client.torrents_info(torrent_hashes=info_hash)
@@ -173,7 +157,7 @@ def _has_wait_tag(info_hash) -> bool:
 
 
 def start_metadata_wait(magnet_link):
-    """Вернуть торрент в qBittorrent для долгого ожидания списка файлов.
+    """Добавить торрент в qBittorrent и начать ждать список файлов.
     Возвращает (info_hash, owned): owned=False, если торрент уже был в клиенте
     (добавлен не ботом) - такой торрент бот не удаляет и не меняет."""
     info_hash = get_info_hash(magnet_link)
@@ -188,13 +172,15 @@ def try_get_files(info_hash):
     try:
         files = client.torrents_files(info_hash)
     except qbittorrentapi.NotFound404Error:
+        # torrents_add возвращает "Ok." раньше, чем торрент появится в клиенте,
+        # поэтому первые запросы могут получить 404 - это значит "еще не готово"
         return None
     return files or None
 
 
 def finish_metadata_wait(info_hash, rename=None, path=None, tags_add=None):
-    """Превратить временный торрент в обычную загрузку: папка, имя, теги.
-    Торрент не пересоздается, чтобы не получать метаданные у редких сидов заново."""
+    """Превратить торрент из ожидания в обычную загрузку: папка, имя, теги.
+    Торрент не пересоздается, чтобы не получать метаданные заново."""
     try:
         if path:
             client.torrents_set_location(location=path, torrent_hashes=info_hash)

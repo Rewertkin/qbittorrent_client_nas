@@ -14,7 +14,8 @@ from . import tmdb_api as tmdb
 from . import qbittorrent_client as qb
 from .message_tools import Message_data
 from .metadata_tools import Metadata, get_name_torrent
-from .metadata_waiter import MetadataWaiter, WaitRequest
+from .metadata_waiter import (MetadataWaiter, WaitRequest, STAGE_FAST, STAGE_LONG,
+                              FAST_WAIT_SECONDS, FAST_CHECK_SECONDS, LONG_CHECK_SECONDS)
 from .config_data import env_keys, config, get_allowed_users
 from .config_logger import setup_logging
 
@@ -140,28 +141,52 @@ def process_message(target: ReplyTarget, text: str):
         send(target, "Магнет ссылка не найдена!")
         return
 
-    send(target, "Получаем список файлов через qBittorrent, это может занять до минуты...")
+    # торрент добавляется в qBittorrent один раз; дальше список файлов ждет фоновый поток,
+    # а этот поток сразу свободен для следующих сообщений
+    if begin_wait(target, text, message_data.magnet, STAGE_FAST):
+        send(target, "Получаем список файлов через qBittorrent, это может занять до минуты...")
+
+
+def begin_wait(target: ReplyTarget, text: str, magnet: str, stage: str) -> bool:
+    """Добавить торрент в qBittorrent и поставить в ожидание списка файлов.
+    stage: STAGE_FAST - первая минута после сообщения, STAGE_LONG - после кнопки "Подождать еще"."""
+    try:
+        info_hash = qb.get_info_hash(magnet)
+    except qb.GetInfoFromMagnet as e:
+        send(target, f"Не удалось получить список файлов торрента: {qb.describe_error(e)}")
+        return False
+
+    if waiter.is_waiting(info_hash):
+        send(target, "Этот торрент уже ожидает список файлов.")
+        return False
 
     try:
-        metadata = Metadata.prepare_from_magnet(message_data.magnet)  # получаем метаданные торрента
-    except qb.MetadataTimeout as e:
-        # мало сидов: предлагаем подождать дольше
-        logger.info("Список файлов не получен за минуту: %s", message_data.magnet)
-        offer_wait(target, text, e)
-        return
+        info_hash, owned = qb.start_metadata_wait(magnet)
     except Exception as e:
-        # qbittorrentapi, GetInfoFromMagnet, MetadataError
-        logger.exception("Не удалось получить метаданные торрента")
+        logger.exception("Не удалось добавить торрент для получения списка файлов")
         send(target, f"Не удалось получить список файлов торрента: {qb.describe_error(e)}")
-        return
+        return False
 
-    continue_with_metadata(target, message_data, metadata)
+    if stage == STAGE_FAST:
+        deadline = waiter.now() + FAST_WAIT_SECONDS
+        check_interval = FAST_CHECK_SECONDS
+    else:
+        deadline = waiter.deadline_after(METADATA_WAIT_MINUTES)
+        check_interval = LONG_CHECK_SECONDS
+
+    request = WaitRequest(info_hash=info_hash, magnet=magnet, message_text=text,
+                          chat_id=target.chat_id, message_id=target.message_id,
+                          deadline=deadline, owned=owned, stage=stage, check_interval=check_interval)
+    if not waiter.add(request):
+        send(target, "Этот торрент уже ожидает список файлов.")
+        return False
+    return True
 
 
 def continue_with_metadata(target: ReplyTarget, message_data: Message_data, metadata: Metadata,
                            waited_hash: str = None):
     """Вторая часть алгоритма: поиск ID, выбор папки и добавление торрента.
-    waited_hash - торрент уже в qBittorrent после долгого ожидания, его не пересоздаем."""
+    waited_hash - торрент бота, который уже в qBittorrent: его перемещаем, а не добавляем заново."""
     logger.info("Метаданные: name=%s, inDir=%s, isMovies=%s, files=%s",
                 metadata.name, metadata.inDir, metadata.isMovies, metadata.files)
 
@@ -258,20 +283,8 @@ def on_wait_button(call):
 
 def start_wait(offer: WaitOffer):
     message_data = Message_data.prepare_message_data(offer.message_text)
-    info_hash = qb.get_info_hash(message_data.magnet)
-    if waiter.is_waiting(info_hash):
-        send(offer.target, "Этот торрент уже ожидает список файлов.")
+    if not begin_wait(offer.target, offer.message_text, message_data.magnet, STAGE_LONG):
         return
-
-    info_hash, owned = qb.start_metadata_wait(message_data.magnet)
-    request = WaitRequest(info_hash=info_hash, magnet=message_data.magnet,
-                          message_text=offer.message_text,
-                          chat_id=offer.target.chat_id, message_id=offer.target.message_id,
-                          deadline=waiter.deadline_after(METADATA_WAIT_MINUTES), owned=owned)
-    if not waiter.add(request):
-        send(offer.target, "Этот торрент уже ожидает список файлов.")
-        return
-
     send(offer.target, f"Ждем список файлов до {minutes_text(METADATA_WAIT_MINUTES)}, проверяю раз в минуту. "
                        "Можно отправлять другие торренты.")
 
@@ -279,8 +292,9 @@ def start_wait(offer: WaitOffer):
 def on_wait_ready(request: WaitRequest, files):
     """Список файлов получен - продолжаем алгоритм с того же места"""
     target = ReplyTarget(request.chat_id, request.message_id)
-    logger.info("Список файлов получен после ожидания: %s", request.info_hash)
-    send(target, "Список файлов получен!")
+    logger.info("Список файлов получен (%s): %s", request.stage, request.info_hash)
+    if request.stage == STAGE_LONG:
+        send(target, "Список файлов получен!")
 
     message_data = Message_data.prepare_message_data(request.message_text)
     metadata = Metadata.from_data(qb.build_torrent_info(request.info_hash, request.magnet, files))
@@ -289,12 +303,12 @@ def on_wait_ready(request: WaitRequest, files):
 
 
 def on_wait_timeout(request: WaitRequest):
-    """Время ожидания вышло - убираем временный торрент и снова предлагаем подождать"""
+    """Время ожидания вышло - убираем временный торрент и предлагаем подождать (еще)"""
     target = ReplyTarget(request.chat_id, request.message_id)
-    logger.info("Список файлов не получен за %s: %s", minutes_text(METADATA_WAIT_MINUTES), request.info_hash)
+    logger.info("Список файлов не получен (%s): %s", request.stage, request.info_hash)
     if request.owned:
         qb.cancel_metadata_wait(request.info_hash)
-    offer_wait(target, request.message_text, qb.MetadataTimeout("Не удалось получить информацию о файлах"))
+    offer_wait(target, request.message_text, qb.MetadataTimeout(qb.METADATA_TIMEOUT_TEXT))
 
 
 def submit_wait_result(fn, request: WaitRequest, *args):
