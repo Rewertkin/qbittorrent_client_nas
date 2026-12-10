@@ -130,8 +130,7 @@ def process_message(target: ReplyTarget, text: str):
         send(target, "Магнет ссылка не найдена!")
         return
 
-    if getattr(config, 'metadata_service', 'external') == 'qb':
-        send(target, "Получаем список файлов через qBittorrent, это может занять до минуты...")
+    send(target, "Получаем список файлов через qBittorrent, это может занять до минуты...")
 
     try:
         metadata = Metadata.prepare_from_magnet(message_data.magnet)  # получаем метаданные торрента
@@ -141,7 +140,7 @@ def process_message(target: ReplyTarget, text: str):
         offer_wait(target, text, e)
         return
     except Exception as e:
-        # requests (external сервис), qbittorrentapi и GetInfoFromMagnet (qb), MetadataError
+        # qbittorrentapi, GetInfoFromMagnet, MetadataError
         logger.exception("Не удалось получить метаданные торрента")
         send(target, f"Не удалось получить список файлов торрента: {qb.describe_error(e)}")
         return
