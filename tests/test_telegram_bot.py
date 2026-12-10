@@ -1,0 +1,161 @@
+"""Слой Telegram: доступ, кнопка, подписи постов, параллельная обработка"""
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.app import build, startup_checks
+from src.pipeline import ReplyTarget
+from src.telegram_bot import TelegramBot
+from tests.conftest import USER_ID, make_settings
+
+
+class SyncExecutor:
+    def submit(self, fn, *args):
+        fn(*args)
+
+
+@pytest.fixture
+def tg():
+    bot = MagicMock()
+    tg = TelegramBot(bot, [USER_ID], wait_minutes=60, executor=SyncExecutor())
+    tg.attach(MagicMock())
+    return tg, bot
+
+
+def message(text=None, caption=None, user=USER_ID):
+    m = MagicMock()
+    m.from_user.id = user
+    m.chat.id = 1
+    m.message_id = 2
+    m.text = text
+    m.caption = caption
+    return m
+
+
+def press(tg, data, user=USER_ID):
+    call = MagicMock()
+    call.data = data
+    call.from_user.id = user
+    tg.on_wait_button(call)
+    return call
+
+
+def button_of(bot):
+    return bot.send_message.call_args.kwargs["reply_markup"].keyboard[0][0]
+
+
+def test_handlers_registered(tg):
+    _, bot = tg
+    assert bot.register_message_handler.call_args.kwargs["content_types"] == \
+        ['text', 'photo', 'video', 'document', 'animation']
+    bot.register_callback_query_handler.assert_called_once()
+
+
+def test_message_passed_to_pipeline(tg):
+    tg_bot, _ = tg
+    tg_bot.on_message(message("текст"))
+    tg_bot.pipeline.handle_message.assert_called_once_with(ReplyTarget(1, 2), "текст")
+
+
+def test_caption_of_media_post(tg):
+    tg_bot, _ = tg
+    tg_bot.on_message(message(caption="подпись"))
+    assert tg_bot.pipeline.handle_message.call_args.args[1] == "подпись"
+
+
+def test_foreign_user_rejected(tg):
+    tg_bot, bot = tg
+    tg_bot.on_message(message("текст", user=999))
+    tg_bot.pipeline.handle_message.assert_not_called()
+    assert bot.send_message.call_args.args[1] == "❌ Извините, у вас нет доступа к этому боту."
+
+
+def test_offer_shows_button(tg):
+    tg_bot, bot = tg
+    tg_bot.offer_wait(ReplyTarget(1, 2), "текст", "Не удалось получить список файлов торрента: X")
+    assert bot.send_message.call_args.args[1] == "Не удалось получить список файлов торрента: X"
+    button = button_of(bot)
+    assert button.text == "Подождать еще 60 минут"
+    assert button.callback_data.startswith("wait:") and len(button.callback_data.encode()) <= 64
+
+
+def test_button_starts_long_wait(tg):
+    tg_bot, bot = tg
+    tg_bot.offer_wait(ReplyTarget(1, 2), "текст", "ошибка")
+    press(tg_bot, button_of(bot).callback_data)
+    tg_bot.pipeline.handle_wait_button.assert_called_once_with(ReplyTarget(1, 2), "текст")
+    bot.edit_message_reply_markup.assert_called_once()
+    assert tg_bot.wait_offers == {}
+
+
+def test_button_pressed_twice_or_after_restart(tg):
+    tg_bot, bot = tg
+    press(tg_bot, "wait:unknown")
+    assert bot.answer_callback_query.call_args.kwargs.get("show_alert") is True
+    tg_bot.pipeline.handle_wait_button.assert_not_called()
+
+
+def test_button_from_foreign_user_ignored(tg):
+    tg_bot, bot = tg
+    tg_bot.offer_wait(ReplyTarget(1, 2), "текст", "ошибка")
+    press(tg_bot, button_of(bot).callback_data, user=999)
+    tg_bot.pipeline.handle_wait_button.assert_not_called()
+    assert len(tg_bot.wait_offers) == 1
+
+
+def test_error_in_step_is_reported(tg):
+    tg_bot, bot = tg
+    tg_bot.pipeline.handle_message.side_effect = RuntimeError("сломалось")
+    tg_bot.pipeline.qb.describe_error.side_effect = str
+    tg_bot.on_message(message("текст"))
+    assert bot.send_message.call_args.args[1] == "Ошибка при обработке сообщения: сломалось"
+
+
+def test_messages_processed_in_parallel():
+    """Пока одно сообщение долго обрабатывается, следующие начинают обрабатываться сразу"""
+    started, release = [], threading.Event()
+    pipeline = MagicMock()
+
+    def slow(target, text):
+        started.append(text)
+        release.wait(5)
+
+    pipeline.handle_message.side_effect = slow
+    pool = ThreadPoolExecutor(max_workers=4)
+    tg_bot = TelegramBot(MagicMock(), [USER_ID], wait_minutes=60, executor=pool)
+    tg_bot.attach(pipeline)
+    for i in range(3):
+        tg_bot.on_message(message(f"msg{i}"))   # возвращается сразу
+    deadline = time.time() + 2
+    while len(started) < 3 and time.time() < deadline:
+        time.sleep(0.01)
+    release.set()
+    pool.shutdown(wait=True)
+    assert sorted(started) == ["msg0", "msg1", "msg2"]
+
+
+# --- сборка приложения и проверки при старте ---------------------------------
+def test_build_wires_everything():
+    tg_bot, pipeline = build(make_settings(), bot=MagicMock())
+    assert tg_bot.pipeline is pipeline
+    assert pipeline.notifier is tg_bot
+
+
+def test_startup_reports_missing_tmdb_token(caplog):
+    settings = make_settings(tmdb_api=None)
+    _, pipeline = build(settings, bot=MagicMock())
+    pipeline.qb = MagicMock()
+    pipeline.qb.check_connection.return_value = "5.0"
+    pipeline.qb.cleanup_stale_waits.return_value = 0
+    startup_checks(settings, pipeline)
+    assert "не задан TMDB_API" in caplog.text
+
+
+def test_startup_reports_qb_login_problem(caplog):
+    settings = make_settings(qb_user=None)
+    _, pipeline = build(settings, bot=MagicMock())
+    startup_checks(settings, pipeline)
+    assert "проверь QB_USER и QB_PASSWORD" in caplog.text

@@ -13,8 +13,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional
 
-from . import qbittorrent_client as qb
-
 logger = logging.getLogger(__name__)
 
 STAGE_FAST = "fast"
@@ -41,8 +39,10 @@ class WaitRequest:
 
 
 class MetadataWaiter:
-    def __init__(self, submit: Callable, on_ready: Callable, on_timeout: Callable,
+    def __init__(self, check_files: Callable[[str], Optional[list]], submit: Callable,
+                 on_ready: Callable, on_timeout: Callable,
                  loop_interval: float = LOOP_INTERVAL_SECONDS, clock: Callable[[], float] = time.monotonic):
+        self._check_files = check_files  # check_files(info_hash) -> список файлов или None
         self._submit = submit          # запуск задачи в пуле потоков: submit(fn, *args)
         self._on_ready = on_ready      # on_ready(request, files)
         self._on_timeout = on_timeout  # on_timeout(request)
@@ -87,7 +87,7 @@ class MetadataWaiter:
 
         for request in due:
             try:
-                files = qb.try_get_files(request.info_hash)
+                files = self._check_files(request.info_hash)
             except Exception:
                 # нет связи с qBittorrent и т.п. - попробуем на следующей проверке
                 logger.exception("Ошибка при проверке торрента %s", request.info_hash)

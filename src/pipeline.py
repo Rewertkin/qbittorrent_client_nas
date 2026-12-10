@@ -1,0 +1,175 @@
+"""Цепочка обработки сообщения, без привязки к Telegram.
+
+сообщение -> разбор -> торрент в qBittorrent и ожидание списка файлов (фоновый поток)
+          -> поиск ID -> имя, папка, теги -> загрузка
+
+Ответы пользователю идут через Notifier, поэтому цепочку можно проверять без Telegram.
+"""
+import logging
+from dataclasses import dataclass
+from typing import Callable, Optional, Protocol
+
+from .identify import IdProvider
+from .parsing import TorrentRequest, parse_message
+from .planner import plan_download
+from .settings import Settings
+from .torrent.metadata import TorrentMetadata
+from .torrent.qbittorrent import (QBittorrent, TorrentError, MetadataTimeout, METADATA_TIMEOUT_TEXT,
+                                  get_info_hash)
+from .torrent.waiter import (MetadataWaiter, WaitRequest, STAGE_FAST, STAGE_LONG,
+                             FAST_WAIT_SECONDS, FAST_CHECK_SECONDS, LONG_CHECK_SECONDS)
+
+logger = logging.getLogger(__name__)
+
+ALREADY_WAITING_TEXT = "Этот торрент уже ожидает список файлов."
+FILES_ERROR_PREFIX = "Не удалось получить список файлов торрента: "
+
+
+@dataclass(frozen=True)
+class ReplyTarget:
+    """Куда отвечать: чат и исходное сообщение пользователя"""
+    chat_id: int
+    message_id: int
+
+
+class Notifier(Protocol):
+    def send(self, target: ReplyTarget, text: str) -> None:
+        """Сообщение пользователю"""
+
+    def offer_wait(self, target: ReplyTarget, message_text: str, error_text: str) -> None:
+        """Сообщение об ошибке получения файлов с кнопкой "Подождать еще" """
+
+
+def minutes_text(n: int) -> str:
+    """'1 минуту', '2 минуты', '60 минут'"""
+    if n % 10 == 1 and n % 100 != 11:
+        word = "минуту"
+    elif 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        word = "минуты"
+    else:
+        word = "минут"
+    return f"{n} {word}"
+
+
+class Pipeline:
+    def __init__(self, settings: Settings, qb: QBittorrent, provider: IdProvider, notifier: Notifier,
+                 submit: Callable, clock: Optional[Callable[[], float]] = None):
+        """submit(target, fn, *args) - запуск шага в пуле потоков с сообщением об ошибке пользователю"""
+        self.settings = settings
+        self.qb = qb
+        self.provider = provider
+        self.notifier = notifier
+        self._submit = submit
+        waiter_kwargs = {'clock': clock} if clock else {}
+        self.waiter = MetadataWaiter(check_files=qb.try_get_files, submit=self._submit_wait_result,
+                                     on_ready=self.on_wait_ready, on_timeout=self.on_wait_timeout,
+                                     **waiter_kwargs)
+
+    # --- вход ----------------------------------------------------------------
+    def handle_message(self, target: ReplyTarget, text: str):
+        send = self.notifier.send
+        send(target, "Анализируем сообщение...")
+
+        request = parse_message(text)
+        logger.info("Данные из сообщения: %r", request)
+
+        if not request.magnet:
+            send(target, "Магнет ссылка не найдена!")
+            return
+
+        # торрент добавляется в qBittorrent один раз; дальше список файлов ждет фоновый поток,
+        # а этот поток сразу свободен для следующих сообщений
+        if self.begin_wait(target, text, request.magnet, STAGE_FAST):
+            send(target, "Получаем список файлов через qBittorrent, это может занять до минуты...")
+
+    def handle_wait_button(self, target: ReplyTarget, text: str):
+        """Нажата кнопка "Подождать еще" """
+        request = parse_message(text)
+        if self.begin_wait(target, text, request.magnet, STAGE_LONG):
+            minutes = minutes_text(self.settings.metadata_wait_minutes)
+            self.notifier.send(target, f"Ждем список файлов до {minutes}, проверяю раз в минуту. "
+                                       "Можно отправлять другие торренты.")
+
+    # --- ожидание списка файлов ----------------------------------------------
+    def begin_wait(self, target: ReplyTarget, text: str, magnet: str, stage: str) -> bool:
+        """Добавить торрент в qBittorrent и поставить в ожидание списка файлов"""
+        send = self.notifier.send
+        try:
+            info_hash = get_info_hash(magnet)
+        except TorrentError as e:
+            send(target, FILES_ERROR_PREFIX + self.qb.describe_error(e))
+            return False
+
+        if self.waiter.is_waiting(info_hash):
+            send(target, ALREADY_WAITING_TEXT)
+            return False
+
+        try:
+            info_hash, owned = self.qb.start_wait(magnet)
+        except Exception as e:
+            logger.exception("Не удалось добавить торрент для получения списка файлов")
+            send(target, FILES_ERROR_PREFIX + self.qb.describe_error(e))
+            return False
+
+        if stage == STAGE_FAST:
+            deadline, check_interval = self.waiter.now() + FAST_WAIT_SECONDS, FAST_CHECK_SECONDS
+        else:
+            deadline = self.waiter.deadline_after(self.settings.metadata_wait_minutes)
+            check_interval = LONG_CHECK_SECONDS
+
+        wait = WaitRequest(info_hash=info_hash, magnet=magnet, message_text=text,
+                           chat_id=target.chat_id, message_id=target.message_id,
+                           deadline=deadline, owned=owned, stage=stage, check_interval=check_interval)
+        if not self.waiter.add(wait):
+            send(target, ALREADY_WAITING_TEXT)
+            return False
+        return True
+
+    def _submit_wait_result(self, fn, wait: WaitRequest, *args):
+        self._submit(ReplyTarget(wait.chat_id, wait.message_id), fn, wait, *args)
+
+    def on_wait_ready(self, wait: WaitRequest, files):
+        """Список файлов получен - продолжаем алгоритм"""
+        target = ReplyTarget(wait.chat_id, wait.message_id)
+        logger.info("Список файлов получен (%s): %s", wait.stage, wait.info_hash)
+        if wait.stage == STAGE_LONG:
+            self.notifier.send(target, "Список файлов получен!")
+
+        request = parse_message(wait.message_text)
+        metadata = self.qb.get_metadata(wait.info_hash, files)
+        self.download(target, request, metadata, waited_hash=wait.info_hash if wait.owned else None)
+
+    def on_wait_timeout(self, wait: WaitRequest):
+        """Время ожидания вышло - убираем торрент и предлагаем подождать (еще)"""
+        target = ReplyTarget(wait.chat_id, wait.message_id)
+        logger.info("Список файлов не получен (%s): %s", wait.stage, wait.info_hash)
+        if wait.owned:
+            self.qb.cancel_wait(wait.info_hash)
+        self.notifier.offer_wait(target, wait.message_text,
+                                 FILES_ERROR_PREFIX + self.qb.describe_error(MetadataTimeout(METADATA_TIMEOUT_TEXT)))
+
+    # --- поиск ID и загрузка --------------------------------------------------
+    def find_id_suffix(self, request: TorrentRequest, metadata: TorrentMetadata) -> Optional[str]:
+        """Суффикс с ID для имени папки; None, если это не видео или ID не найден"""
+        if not metadata.has_video:
+            return None
+        film_id = self.provider.find_id(request)
+        return self.provider.suffix(film_id) if film_id > 0 else None
+
+    def download(self, target: ReplyTarget, request: TorrentRequest, metadata: TorrentMetadata,
+                 waited_hash: Optional[str] = None):
+        """Поиск ID, выбор папки и загрузка.
+        waited_hash - торрент бота, который уже в qBittorrent: его перемещаем, а не добавляем заново."""
+        logger.info("Метаданные: name=%s, has_root_folder=%s, has_video=%s, files=%d",
+                    metadata.name, metadata.has_root_folder, metadata.has_video, len(metadata.files))
+        self.notifier.send(target, "Подготавливаем torrent к скачиванию...")
+
+        s = self.settings
+        plan = plan_download(request, metadata, self.find_id_suffix(request, metadata),
+                             s.default_path, s.movies_path, s.serials_path)
+
+        if waited_hash:
+            result = self.qb.finish_wait(waited_hash, rename=plan.name, path=plan.path, tags=plan.tags)
+        else:
+            result = self.qb.add(request.magnet, rename=plan.name, path=plan.path, tags=plan.tags)
+        self.notifier.send(target, f"{result} Папка: {plan.path}")
