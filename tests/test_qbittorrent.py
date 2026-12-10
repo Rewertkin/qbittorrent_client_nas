@@ -142,3 +142,13 @@ def test_client_calls_are_serialized():
     for t in threads:
         t.join()
     assert peak[0] == 1
+
+
+
+def test_without_host_gives_clear_error():
+    qb = QBittorrent(None, None, "u", "p")
+    with pytest.raises(TorrentError, match="QB_HOST"):
+        qb.check_connection()
+    with pytest.raises(TorrentError, match="QB_HOST"):
+        qb.start_wait(MAGNET)
+    assert "QB_HOST" in qb.add(MAGNET)

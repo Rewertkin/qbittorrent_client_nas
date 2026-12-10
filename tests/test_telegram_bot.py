@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from src.app import build, startup_checks
+from src.app import build, startup_checks, startup_message
 from src.pipeline import ReplyTarget
 from src.telegram_bot import TelegramBot
 from tests.conftest import USER_ID, make_settings
@@ -150,15 +150,62 @@ def test_startup_reports_missing_tmdb_token(caplog):
     pipeline.qb = MagicMock()
     pipeline.qb.check_connection.return_value = "5.0"
     pipeline.qb.cleanup_stale_waits.return_value = 0
-    startup_checks(settings, pipeline)
+    problems = startup_checks(settings, pipeline)
+    assert any("не задан TMDB_API" in p for p in problems)
     assert "не задан TMDB_API" in caplog.text
 
 
-def test_startup_reports_qb_login_problem(caplog):
+def test_startup_reports_qb_login_problem():
     settings = make_settings(qb_user=None)
     _, pipeline = build(settings, bot=MagicMock())
-    startup_checks(settings, pipeline)
-    assert "проверь QB_USER и QB_PASSWORD" in caplog.text
+    problems = startup_checks(settings, pipeline)
+    assert any("проверь QB_USER и QB_PASSWORD" in p for p in problems)
+
+
+def test_startup_without_problems():
+    settings = make_settings()
+    _, pipeline = build(settings, bot=MagicMock())
+    pipeline.qb = MagicMock()
+    pipeline.qb.check_connection.return_value = "5.0"
+    pipeline.qb.cleanup_stale_waits.return_value = 0
+    assert startup_checks(settings, pipeline) == []
+
+
+def test_problems_sent_to_all_allowed_users():
+    bot = MagicMock()
+    tg_bot, _ = build(make_settings(allowed_users=(1, 2)), bot=bot)
+    tg_bot.notify_users(startup_message(["Не задан MOVIES_PATH - используется DEFAULT_PATH"]))
+    assert [c.args[0] for c in bot.send_message.call_args_list] == [1, 2]
+    text = bot.send_message.call_args.args[1]
+    assert text.startswith("⚠️ Бот запущен, но есть проблемы с настройками:")
+    assert "• Не задан MOVIES_PATH" in text
+
+
+def test_main_starts_with_empty_settings(monkeypatch):
+    """Ничего не задано, кроме токена: бот все равно запускается и присылает предупреждение"""
+    import src.app as app
+    from src.settings import load_settings
+    bot = MagicMock()
+    monkeypatch.setattr(app, "load_settings", lambda: load_settings({"TG_BOT_TOKEN": "1:a", "ALLOWED_USERS": "7"},
+                                                                    config_path=None))
+    monkeypatch.setattr(app, "setup_logging", lambda f: None)
+    monkeypatch.setattr(app.telebot, "TeleBot", lambda *a, **k: bot)
+    app.main()
+    bot.infinity_polling.assert_called_once()
+    sent = bot.send_message.call_args
+    assert sent.args[0] == 7 and "QB_HOST" in sent.args[1]
+
+
+def test_main_without_token_waits_instead_of_crashing(monkeypatch, caplog):
+    import src.app as app
+    from src.settings import load_settings
+    waited = []
+    monkeypatch.setattr(app, "load_settings", lambda: load_settings({}, config_path=None))
+    monkeypatch.setattr(app, "setup_logging", lambda f: None)
+    monkeypatch.setattr(app, "wait_forever", lambda: waited.append(True))
+    app.main()
+    assert waited == [True]
+    assert "Не задан TG_BOT_TOKEN" in caplog.text
 
 
 # --- одно сообщение-статус ---------------------------------------------------
@@ -230,3 +277,14 @@ def test_edit_failure_falls_back_to_new_message(status_bot):
         "editMessageText", "", {"error_code": 400, "description": "Bad Request: message to edit not found"})
     tg_bot.send(T, "b")
     assert bot.send_message.call_count == 2
+
+
+
+def test_network_error_on_startup_message_does_not_stop_bot():
+    import requests
+    bot = MagicMock()
+    bot.send_message.side_effect = requests.exceptions.ConnectionError("нет связи с api.telegram.org")
+    tg_bot, _ = build(make_settings(allowed_users=(1, 2)), bot=bot)
+    tg_bot.notify_users("текст")          # не бросает исключение
+    tg_bot.send(ReplyTarget(1, 2), "a")   # и обычные ответы тоже
+    assert bot.send_message.call_count == 3
