@@ -14,6 +14,8 @@ from src.message_tools import correct_forbidden_characters, Message_data
         ("Control\x00char", "Control_char"),
         ("Test./Name", "Test._Name"),
         ("Test.\\Name", "Test._Name"),
+        ("Name with trailing space ", "Name with trailing space"),
+        (" .Hidden. ", "Hidden"),
     ]
 )
 def test_correct_forbidden_characters(input_name, expected_name):
@@ -172,3 +174,51 @@ def test_prepare_message_data(message_text, expected_data):
 )
 def test_prepare_message_data_titles(message_text, expected_titles):
     assert Message_data.prepare_message_data(message_text).titles == expected_titles
+
+
+
+# 3. Сезоны, magnet, год, заголовок
+# -----------------------------------------------------------------------------
+def parse_title(title_line, header="[1] #1 [rutracker], 2020-01-01:"):
+    return Message_data.prepare_message_data(f"{header}\n{title_line}\nmagnet:?xt=urn:btih:{'A' * 40}\n")
+
+
+@pytest.mark.parametrize("title_line, season", [
+    ("Офис / The Office / 3 сезон (Кен Куопис) [2006, США, комедия, WEB-DL]", "3"),
+    ("Офис / The Office / 1-й сезон (Кен Куопис) [2005, США, комедия, WEB-DL]", "1"),
+    ("Тьма / Dark / Серии: 1-10 из 10 (Баран бо Одар) [2017, Германия, WEB-DL]", "1"),
+    ("Сериал / Show (Реж) [2019, США, S02E05, WEB-DL]", "2"),
+    ("Сериал / Show / Season 4 (Реж) [2019, США, WEB-DL]", "4"),
+    ("Поколение убийц / Generation Kill / Сезон: 1 / Серии: 1-7 из 7 (Реж) [2008, США]", "1"),
+    ("Бэтмен: Начало / Batman Begins (Кристофер Нолан) [2005, боевик, BDRip 720p]", None),
+    ("Матрица / The Matrix (Вачовски) [1999, США, фантастика, BDRip 1080p] Dub + Sub (Rus, Eng)", None),
+])
+def test_season_detection(title_line, season):
+    assert parse_title(title_line).season == season
+
+
+def test_magnet_word_in_title_is_not_a_link():
+    md = parse_title("magnetic / Магнит [2015, драма]")
+    assert md.magnet == "magnet:?xt=urn:btih:" + "A" * 40
+    assert md.title == "magnetic"
+
+
+def test_magnet_stops_at_whitespace():
+    md = Message_data.prepare_message_data("x:\nФильм [2000, драма]\nmagnet:?xt=urn:btih:ABC&dn=x копировать\n")
+    assert md.magnet == "magnet:?xt=urn:btih:ABC&dn=x"
+
+
+def test_year_not_taken_from_resolution():
+    md = parse_title("Фильм / Film [1080p] [2010, драма]")
+    assert md.year == 2010
+    assert md.title == "Фильм"
+
+
+def test_title_line_without_colon_header():
+    md = Message_data.prepare_message_data(f"Матрица / The Matrix [1999, фантастика]\nmagnet:?xt=urn:btih:{'C' * 40}")
+    assert (md.title, md.alternative_title, md.year) == ("Матрица", "The Matrix", 1999)
+
+
+def test_empty_message():
+    md = Message_data.prepare_message_data(None)
+    assert md.magnet is None and md.title is None
