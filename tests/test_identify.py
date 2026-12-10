@@ -1,6 +1,8 @@
 """Поиск ID в TMDB и Кинопоиске без сети: HTTP-сеанс подменен"""
 from unittest.mock import MagicMock
 
+import pytest
+
 import requests
 
 from src.identify import FoundTitle, KinopoiskProvider, TmdbProvider, create_provider
@@ -182,16 +184,95 @@ def test_kinopoisk_filters_series_flag(message_serials_gto):
 def test_tmdb_series_start_year(message_serials_gto):
     provider, _ = tmdb([{"id": 2, "name": "GTO", "original_name": "GTO: Great Teacher Onizuka",
                          "first_air_date": "1999-06-30"}])
-    assert provider.find(message_serials_gto) == FoundTitle(2, 1999)
+    assert provider.find(message_serials_gto) == FoundTitle(2, 1999, "GTO", "tv")
 
 
 def test_tmdb_movie_year():
     provider, _ = tmdb([{"id": 7, "title": "Судьба человека", "release_date": "1959-04-12"}])
-    assert provider.find(SUDBA) == FoundTitle(7, 1959)
+    assert provider.find(SUDBA) == FoundTitle(7, 1959, "Судьба человека", "movie")
 
 
 def test_kinopoisk_series_start_year():
     office = TorrentRequest(title="Офис", alternative_title="The Office", year=2006, season="3", season_number=3)
     provider, _ = kp_provider([{"id": 9, "year": 2006, "isSeries": True, "name": "Офис",
                                 "releaseYears": [{"start": 2005, "end": 2013}]}])
-    assert provider.find(office) == FoundTitle(9, 2005)
+    assert provider.find(office) == FoundTitle(9, 2005, "Офис", "tv")
+
+
+
+# --- ручной ID ---------------------------------------------------------------
+from src.identify import TitleReference  # noqa: E402
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("1583756", TitleReference(1583756)),
+    (" 1583756 ", TitleReference(1583756)),
+    ("https://www.themoviedb.org/movie/1583756", TitleReference(1583756, "movie")),
+    ("https://www.themoviedb.org/movie/1583756-nobody", TitleReference(1583756, "movie")),
+    ("https://www.themoviedb.org/movie/1583756-nobody?language=ru-RU", TitleReference(1583756, "movie")),
+    ("themoviedb.org/tv/82596-emily-in-paris", TitleReference(82596, "tv")),
+    ("https://www.themoviedb.org/ru-RU/movie/1304434", TitleReference(1304434, "movie")),
+    ("ну этот фильм", None),
+    ("https://www.imdb.com/title/tt36733027/", None),
+    ("", None),
+])
+def test_tmdb_parse_reference(text, expected):
+    assert TmdbProvider("t").parse_reference(text) == expected
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("1234567", TitleReference(1234567)),
+    ("https://www.kinopoisk.ru/film/1234567/", TitleReference(1234567, "movie")),
+    ("https://www.kinopoisk.ru/series/464963/", TitleReference(464963, "tv")),
+])
+def test_kinopoisk_parse_reference(text, expected):
+    assert KinopoiskProvider("t").parse_reference(text) == expected
+
+
+def details_response(status, data=None):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.json.return_value = data or {}
+    return resp
+
+
+def test_tmdb_lookup_movie_by_link():
+    provider, get = tmdb()
+    get.return_value = details_response(200, {"id": 1304434, "title": "Маленькие демоны путешествуют на Запад",
+                                              "release_date": "2025-08-02"})
+    found = provider.lookup(TitleReference(1304434, "movie"), is_series=False)
+    assert found == FoundTitle(1304434, 2025, "Маленькие демоны путешествуют на Запад", "movie")
+    assert get.call_args.args[0] == "https://api.themoviedb.org/3/movie/1304434"
+    assert provider.url(found) == "https://www.themoviedb.org/movie/1304434"
+
+
+def test_tmdb_lookup_bare_id_tries_other_kind():
+    """Только цифры: если в торренте серии, сначала сериал, при 404 - фильм"""
+    provider, get = tmdb()
+    get.side_effect = [details_response(404),
+                       details_response(200, {"id": 5, "title": "Фильм", "release_date": "2020-01-01"})]
+    found = provider.lookup(TitleReference(5), is_series=True)
+    assert [c.args[0] for c in get.call_args_list] == ["https://api.themoviedb.org/3/tv/5",
+                                                       "https://api.themoviedb.org/3/movie/5"]
+    assert found.kind == "movie"
+
+
+def test_tmdb_lookup_series_start_year():
+    provider, get = tmdb()
+    get.return_value = details_response(200, {"id": 82596, "name": "Эмили в Париже", "first_air_date": "2020-10-02"})
+    found = provider.lookup(TitleReference(82596, "tv"), is_series=False)
+    assert found == FoundTitle(82596, 2020, "Эмили в Париже", "tv")
+    assert provider.url(found) == "https://www.themoviedb.org/tv/82596"
+
+
+def test_tmdb_lookup_unknown_id():
+    provider, get = tmdb()
+    get.return_value = details_response(404)
+    assert provider.lookup(TitleReference(999999999), is_series=False) is None
+
+
+def test_found_has_title_for_link():
+    provider, _ = tmdb([{"id": 1583756, "title": "Nobody", "original_title": "Nobody", "release_date": "2025-07-08"}])
+    found = provider.find(TorrentRequest(title="Х", alternative_title="Nobody", year=2025))
+    assert provider.url(found) == "https://www.themoviedb.org/movie/1583756"
+    assert found.title == "Nobody"

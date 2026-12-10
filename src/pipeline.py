@@ -9,7 +9,7 @@ import logging
 from dataclasses import dataclass
 from typing import Callable, Optional, Protocol
 
-from .identify import FoundTitle, IdProvider
+from .identify import FoundTitle, IdProvider, KIND_TV
 from .parsing import TorrentRequest, parse_message
 from .planner import plan_download
 from .settings import Settings
@@ -32,6 +32,24 @@ class ReplyTarget:
     message_id: int
 
 
+@dataclass(frozen=True)
+class DownloadResult:
+    """Итог добавления торрента для сообщения пользователю"""
+    result: str                          # "Торрент добавлен!" или текст ошибки
+    location: str                        # где окажутся файлы
+    found_title: Optional[str] = None    # "Название (год)" у поставщика ID
+    found_url: Optional[str] = None      # ссылка на страницу фильма
+    fix_hash: Optional[str] = None       # торрент, у которого можно исправить ID (кнопка)
+    provider_name: Optional[str] = None
+
+
+FIX_PROMPT_EXAMPLES = {
+    "TMDB": "1583756\nhttps://www.themoviedb.org/movie/1583756\nhttps://www.themoviedb.org/movie/1583756-nobody",
+    "Кинопоиск": "1234567\nhttps://www.kinopoisk.ru/film/1234567/",
+}
+FIX_OK_TEXT = "ID исправлен!"
+
+
 class Notifier(Protocol):
     def send(self, target: ReplyTarget, text: str) -> None:
         """Сообщение пользователю"""
@@ -39,8 +57,8 @@ class Notifier(Protocol):
     def offer_wait(self, target: ReplyTarget, message_text: str, error_text: str) -> None:
         """Сообщение об ошибке получения файлов с кнопкой "Подождать еще" """
 
-    def send_result(self, target: ReplyTarget, result: str, location: str) -> None:
-        """Итог добавления торрента и папка, куда он скачивается"""
+    def send_result(self, target: ReplyTarget, result: DownloadResult) -> None:
+        """Итог добавления торрента: папка, найденный фильм, кнопка исправления ID"""
 
 
 def minutes_text(n: int) -> str:
@@ -184,4 +202,66 @@ class Pipeline:
             # торрент добавлен не ботом и уже есть в клиенте - qBittorrent его не добавит повторно
             result = self.qb.add(request.magnet, rename=plan.name, path=plan.path)
         logger.info("Итог: %s Имя: %r, файлы: %s", result, plan.name, plan.location)
-        self.notifier.send_result(target, result, plan.location)
+        # исправить ID можно только у видео, которое бот сам добавил и успешно разложил
+        can_fix = bool(waited_hash) and metadata.has_video and result == "Торрент добавлен!"
+        self.notifier.send_result(target, self._result(result, plan.location, found,
+                                                       waited_hash if can_fix else None))
+
+    def _result(self, result: str, location: str, found: Optional[FoundTitle],
+                fix_hash: Optional[str]) -> DownloadResult:
+        title = None
+        if found:
+            title = found.title or str(found.id)
+            if found.year:
+                title = f"{title} ({found.year})"
+        return DownloadResult(result=result, location=location, found_title=title,
+                              found_url=self.provider.url(found) if found else None,
+                              fix_hash=fix_hash, provider_name=self.provider.name)
+
+    # --- ручное исправление ID ------------------------------------------------
+    def fix_problem(self, info_hash: str) -> Optional[str]:
+        """Почему у торрента нельзя менять ID; None - можно"""
+        progress = self.qb.progress(info_hash)
+        if progress is None:
+            return "Торрент не найден в qBittorrent."
+        if progress >= 1:
+            return "Торрент уже скачан полностью - ID можно менять только во время загрузки."
+        return None
+
+    def fix_id(self, target: ReplyTarget, info_hash: str, text: str):
+        """Пользователь прислал правильный ID: все данные берутся по нему из API,
+        торрент переименовывается и переносится по тем же правилам, что при добавлении"""
+        send = self.notifier.send
+        reference = self.provider.parse_reference(text)
+        if reference is None:
+            send(target, self.fix_prompt())
+            return
+
+        problem = self.fix_problem(info_hash)
+        if problem:
+            send(target, problem)
+            return
+
+        metadata = self.qb.current_metadata(info_hash)
+        found = self.provider.lookup(reference, is_series=metadata.looks_like_series)
+        if found is None:
+            send(target, f"В {self.provider.name} нет фильма или сериала с ID {reference.id}.")
+            return
+
+        is_series = found.kind == KIND_TV
+        request = TorrentRequest(title=found.title, year=found.year,
+                                 season="1" if is_series else None,
+                                 season_number=metadata.season_number if is_series else None)
+        s = self.settings
+        plan = plan_download(request, metadata, found, self.provider.suffix(found.id),
+                             s.default_path, s.movies_path, s.serials_path)
+        result = self.qb.finish_wait(info_hash, rename=plan.name, path=plan.path,
+                                     root_folder=plan.root_folder, rename_root_to=plan.rename_root_to)
+        ok = result == "Торрент добавлен!"
+        logger.info("ID исправлен вручную на %s: %s Имя: %r, файлы: %s", found.id, result, plan.name, plan.location)
+        self.notifier.send_result(target, self._result(FIX_OK_TEXT if ok else result, plan.location, found,
+                                                       info_hash if ok else None))
+
+    def fix_prompt(self) -> str:
+        examples = FIX_PROMPT_EXAMPLES.get(self.provider.name, "")
+        return f"Пришли ID или ссылку на {self.provider.name}, например:\n{examples}".rstrip()
