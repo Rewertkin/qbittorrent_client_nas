@@ -3,7 +3,6 @@ import logging
 import os
 from typing import Optional
 from .message_tools import correct_forbidden_characters, Message_data
-from .qbittorrent_client import get_info_from_magnet_by_qb
 
 logger = logging.getLogger(__name__)
 
@@ -13,9 +12,6 @@ class MetadataError(Exception):
     pass
 
 
-def get_metadata_api(magnet):
-    """Получить метаданные по магнет ссылке через qBittorrent"""
-    return get_info_from_magnet_by_qb(magnet)
 
 def is_file_in_directory(data):
     """Проверяет, указана ли папка на верхнем уровне в торренте"""
@@ -70,10 +66,6 @@ class Metadata:
     inDir: Optional[bool] = None
     isMovies: Optional[bool] = False
     files: Optional[list] = None
-
-    @classmethod
-    def prepare_from_magnet(cls, magnet) -> 'Metadata':
-        return cls.from_data(get_metadata_api(magnet))
 
     @classmethod
     def from_data(cls, data) -> 'Metadata':
