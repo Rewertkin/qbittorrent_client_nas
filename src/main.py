@@ -1,11 +1,20 @@
 """бот для добавления на скачивание на основе переданного сообщения"""
 import logging
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Dict
+
 import telebot
+from telebot import types
+
 from . import kinopoisk_api as kp
 from . import tmdb_api as tmdb
 from . import qbittorrent_client as qb
 from .message_tools import Message_data
 from .metadata_tools import Metadata, get_name_torrent
+from .metadata_waiter import MetadataWaiter, WaitRequest
 from .config_data import env_keys, config, get_allowed_users
 from .config_logger import setup_logging
 
@@ -19,6 +28,45 @@ bot = telebot.TeleBot(TG_BOT_TOKEN)
 
 WHITELIST = get_allowed_users(env_keys, config)
 
+# сколько минут ждать список файлов после нажатия кнопки "Подождать еще"
+METADATA_WAIT_MINUTES = int(getattr(config, 'metadata_wait_minutes', 60))
+# сообщения обрабатываются в пуле, чтобы долгие операции не блокировали прием новых
+MAX_WORKERS = int(getattr(config, 'max_workers', 8))
+
+
+
+def minutes_text(n: int) -> str:
+    """'1 минуту', '2 минуты', '60 минут'"""
+    if n % 10 == 1 and n % 100 != 11:
+        word = "минуту"
+    elif 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        word = "минуты"
+    else:
+        word = "минут"
+    return f"{n} {word}"
+
+
+executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="bot-worker")
+
+
+@dataclass(frozen=True)
+class ReplyTarget:
+    """Куда отвечать: чат и исходное сообщение пользователя"""
+    chat_id: int
+    message_id: int
+
+
+@dataclass(frozen=True)
+class WaitOffer:
+    """Сообщение, для которого показана кнопка "Подождать еще" """
+    target: ReplyTarget
+    message_text: str
+
+
+# кнопки "Подождать еще": id кнопки -> данные сообщения. Хранятся в памяти
+wait_offers: Dict[str, WaitOffer] = {}
+wait_offers_lock = threading.Lock()
+
 
 def startup_checks():
     """Проверки при старте: пишем в лог понятную причину, если qBittorrent недоступен"""
@@ -27,57 +75,88 @@ def startup_checks():
         logger.info("Подключение к qBittorrent: OK, версия %s", version)
     except Exception as e:
         logger.error("Подключение к qBittorrent не удалось: %s", qb.describe_error(e))
-
-
-def safe_reply(message, text):
-    """Ответить на сообщение, не роняя обработчик при ошибке Telegram API"""
+        return
     try:
-        bot.reply_to(message, text)
+        removed = qb.cleanup_stale_waits()
+        if removed:
+            logger.info("Удалено временных торрентов от прошлого запуска: %d", removed)
+    except Exception:
+        logger.exception("Не удалось удалить временные торренты от прошлого запуска")
+
+
+def send(target: ReplyTarget, text: str, reply_markup=None):
+    """Ответить на сообщение пользователя, не роняя обработку при ошибке Telegram API"""
+    try:
+        bot.send_message(target.chat_id, text, reply_markup=reply_markup,
+                         reply_parameters=types.ReplyParameters(message_id=target.message_id,
+                                                                allow_sending_without_reply=True))
     except telebot.apihelper.ApiTelegramException:
         logger.exception("Ошибка при отправке сообщения в Telegram")
 
 
+def run_safely(target: ReplyTarget, fn, *args):
+    """Выполнить шаг обработки; любую ошибку залогировать и сообщить пользователю"""
+    try:
+        fn(*args)
+    except Exception as e:
+        logger.exception("Ошибка при обработке сообщения")
+        send(target, f"Ошибка при обработке сообщения: {qb.describe_error(e)}")
+
+
+def submit(target: ReplyTarget, fn, *args):
+    executor.submit(run_safely, target, fn, *args)
+
+
 @bot.message_handler(func=lambda message: True)  # Обрабатывает все текстовые сообщения
 def echo_all(message):
+    target = ReplyTarget(message.chat.id, message.message_id)
     user_id = message.from_user.id
     if user_id not in WHITELIST:
-        safe_reply(message, "❌ Извините, у вас нет доступа к этому боту.")
+        send(target, "❌ Извините, у вас нет доступа к этому боту.")
         logger.warning("Доступ запрещен для %s", user_id)
         return
 
-    try:
-        process_message(message)
-    except Exception as e:
-        # Любая непредвиденная ошибка: логируем и сообщаем пользователю, а не молчим
-        logger.exception("Ошибка при обработке сообщения")
-        safe_reply(message, f"Ошибка при обработке сообщения: {qb.describe_error(e)}")
+    # обработка в пуле потоков: обработчик Telegram сразу свободен для следующих сообщений
+    submit(target, process_message, target, message.text)
 
 
-def process_message(message):
-    safe_reply(message, "Анализируем сообщение...")
+def process_message(target: ReplyTarget, text: str):
+    send(target, "Анализируем сообщение...")
 
-    message_data = Message_data.prepare_message_data(message.text)  # получаем данные из сообщения
+    message_data = Message_data.prepare_message_data(text)  # получаем данные из сообщения
     logger.info("Данные из сообщения: %r", message_data)
 
     if not message_data.magnet:
-        safe_reply(message, "Магнет ссылка не найдена!")
+        send(target, "Магнет ссылка не найдена!")
         return
 
     if getattr(config, 'metadata_service', 'external') == 'qb':
-        safe_reply(message, "Получаем список файлов через qBittorrent, это может занять до минуты...")
+        send(target, "Получаем список файлов через qBittorrent, это может занять до минуты...")
 
     try:
         metadata = Metadata.prepare_from_magnet(message_data.magnet)  # получаем метаданные торрента
+    except qb.MetadataTimeout as e:
+        # мало сидов: предлагаем подождать дольше
+        logger.info("Список файлов не получен за минуту: %s", message_data.magnet)
+        offer_wait(target, text, e)
+        return
     except Exception as e:
         # requests (external сервис), qbittorrentapi и GetInfoFromMagnet (qb), MetadataError
         logger.exception("Не удалось получить метаданные торрента")
-        safe_reply(message, f"Не удалось получить список файлов торрента: {qb.describe_error(e)}")
+        send(target, f"Не удалось получить список файлов торрента: {qb.describe_error(e)}")
         return
 
+    continue_with_metadata(target, message_data, metadata)
+
+
+def continue_with_metadata(target: ReplyTarget, message_data: Message_data, metadata: Metadata,
+                           waited_hash: str = None):
+    """Вторая часть алгоритма: поиск ID, выбор папки и добавление торрента.
+    waited_hash - торрент уже в qBittorrent после долгого ожидания, его не пересоздаем."""
     logger.info("Метаданные: name=%s, inDir=%s, isMovies=%s, files=%s",
                 metadata.name, metadata.inDir, metadata.isMovies, metadata.files)
 
-    safe_reply(message, "Подготавливаем torrent к скачиванию...")
+    send(target, "Подготавливаем torrent к скачиванию...")
 
     id_film = 0
     if metadata.isMovies:
@@ -116,12 +195,109 @@ def process_message(message):
     name_torrent = get_name_torrent(message_data, metadata, id_suffix)
 
     # добавляем задачу на скачивание
-    result_string = qb.add_torrent_from_magnet(message_data.magnet, rename=name_torrent,
-                                               path=path_download, tags_add=tags_add)
-    safe_reply(message, result_string + f" Папка: {path_download}")
+    if waited_hash:
+        result_string = qb.finish_metadata_wait(waited_hash, rename=name_torrent,
+                                                path=path_download, tags_add=tags_add)
+    else:
+        result_string = qb.add_torrent_from_magnet(message_data.magnet, rename=name_torrent,
+                                                   path=path_download, tags_add=tags_add)
+    send(target, result_string + f" Папка: {path_download}")
+
+
+# --- кнопка "Подождать еще" -------------------------------------------------
+
+WAIT_CALLBACK_PREFIX = "wait:"
+
+
+def offer_wait(target: ReplyTarget, message_text: str, error: Exception):
+    """Сообщение об ошибке получения файлов с кнопкой "Подождать еще N минут" """
+    offer_id = uuid.uuid4().hex[:16]
+    with wait_offers_lock:
+        wait_offers[offer_id] = WaitOffer(target, message_text)
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton(f"Подождать еще {minutes_text(METADATA_WAIT_MINUTES)}",
+                                          callback_data=WAIT_CALLBACK_PREFIX + offer_id))
+    send(target, f"Не удалось получить список файлов торрента: {qb.describe_error(error)}",
+         reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or '').startswith(WAIT_CALLBACK_PREFIX))
+def on_wait_button(call):
+    if call.from_user.id not in WHITELIST:
+        bot.answer_callback_query(call.id, "Нет доступа")
+        return
+
+    offer_id = call.data[len(WAIT_CALLBACK_PREFIX):]
+    with wait_offers_lock:
+        offer = wait_offers.pop(offer_id, None)
+
+    if offer is None:
+        bot.answer_callback_query(call.id, "Запрос устарел (бот перезапускался). Отправь сообщение заново.",
+                                  show_alert=True)
+        return
+
+    bot.answer_callback_query(call.id)
+    # убираем кнопку, чтобы не нажать дважды
+    try:
+        bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+    except telebot.apihelper.ApiTelegramException:
+        logger.exception("Не удалось убрать кнопку")
+
+    submit(offer.target, start_wait, offer)
+
+
+def start_wait(offer: WaitOffer):
+    message_data = Message_data.prepare_message_data(offer.message_text)
+    info_hash = qb.get_info_hash(message_data.magnet)
+    if waiter.is_waiting(info_hash):
+        send(offer.target, "Этот торрент уже ожидает список файлов.")
+        return
+
+    info_hash, owned = qb.start_metadata_wait(message_data.magnet)
+    request = WaitRequest(info_hash=info_hash, magnet=message_data.magnet,
+                          message_text=offer.message_text,
+                          chat_id=offer.target.chat_id, message_id=offer.target.message_id,
+                          deadline=waiter.deadline_after(METADATA_WAIT_MINUTES), owned=owned)
+    if not waiter.add(request):
+        send(offer.target, "Этот торрент уже ожидает список файлов.")
+        return
+
+    send(offer.target, f"Ждем список файлов до {minutes_text(METADATA_WAIT_MINUTES)}, проверяю раз в минуту. "
+                       "Можно отправлять другие торренты.")
+
+
+def on_wait_ready(request: WaitRequest, files):
+    """Список файлов получен - продолжаем алгоритм с того же места"""
+    target = ReplyTarget(request.chat_id, request.message_id)
+    logger.info("Список файлов получен после ожидания: %s", request.info_hash)
+    send(target, "Список файлов получен!")
+
+    message_data = Message_data.prepare_message_data(request.message_text)
+    metadata = Metadata.from_data(qb.build_torrent_info(request.info_hash, request.magnet, files))
+    continue_with_metadata(target, message_data, metadata,
+                           waited_hash=request.info_hash if request.owned else None)
+
+
+def on_wait_timeout(request: WaitRequest):
+    """Время ожидания вышло - убираем временный торрент и снова предлагаем подождать"""
+    target = ReplyTarget(request.chat_id, request.message_id)
+    logger.info("Список файлов не получен за %s: %s", minutes_text(METADATA_WAIT_MINUTES), request.info_hash)
+    if request.owned:
+        qb.cancel_metadata_wait(request.info_hash)
+    offer_wait(target, request.message_text, qb.MetadataTimeout("Не удалось получить информацию о файлах"))
+
+
+def submit_wait_result(fn, request: WaitRequest, *args):
+    """Запуск обработчиков ожидания в пуле потоков с сообщением об ошибке пользователю"""
+    submit(ReplyTarget(request.chat_id, request.message_id), fn, request, *args)
+
+
+waiter = MetadataWaiter(submit=submit_wait_result, on_ready=on_wait_ready, on_timeout=on_wait_timeout)
 
 
 if __name__ == '__main__':
     startup_checks()
+    waiter.start()
     logger.info("Бот запущен...")
     bot.infinity_polling()
