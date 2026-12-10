@@ -1,8 +1,8 @@
-# tests/test_message_tools.py
 import pytest
-from src.message_tools import correct_forbidden_characters, Message_data
+from src.parsing import TorrentRequest, parse_message
+from src.planner import sanitize_name
 
-# 1. Тесты для correct_forbidden_characters
+# 1. Тесты для sanitize_name
 # -----------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "input_name, expected_name",
@@ -18,14 +18,14 @@ from src.message_tools import correct_forbidden_characters, Message_data
         (" .Hidden. ", "Hidden"),
     ]
 )
-def test_correct_forbidden_characters(input_name, expected_name):
-    assert correct_forbidden_characters(input_name) == expected_name
+def test_sanitize_name(input_name, expected_name):
+    assert sanitize_name(input_name) == expected_name
 
-# 2. Тесты для Message_data.prepare_message_data
+# 2. Тесты для parse_message
 # -----------------------------------------------------------------------------
 
-def assert_message_data_equals(result_data: Message_data, expected_data: dict):
-    assert isinstance(result_data, Message_data)
+def assert_message_data_equals(result_data: TorrentRequest, expected_data: dict):
+    assert isinstance(result_data, TorrentRequest)
     assert result_data.magnet == expected_data.get("magnet")
     assert result_data.title == expected_data.get("title")
     assert result_data.alternative_title == expected_data.get("alternative_title")
@@ -159,7 +159,7 @@ def test_prepare_message_data(message_text, expected_data):
     # elif "Поколение убийц" in message_text:
     #     print(f"\nTesting with: Поколение убийц")
 
-    result = Message_data.prepare_message_data(message_text)
+    result = parse_message(message_text)
     assert_message_data_equals(result, expected_data)
 
 @pytest.mark.parametrize(
@@ -173,14 +173,14 @@ def test_prepare_message_data(message_text, expected_data):
     ]
 )
 def test_prepare_message_data_titles(message_text, expected_titles):
-    assert Message_data.prepare_message_data(message_text).titles == expected_titles
+    assert parse_message(message_text).titles == expected_titles
 
 
 
 # 3. Сезоны, magnet, год, заголовок
 # -----------------------------------------------------------------------------
 def parse_title(title_line, header="[1] #1 [rutracker], 2020-01-01:"):
-    return Message_data.prepare_message_data(f"{header}\n{title_line}\nmagnet:?xt=urn:btih:{'A' * 40}\n")
+    return parse_message(f"{header}\n{title_line}\nmagnet:?xt=urn:btih:{'A' * 40}\n")
 
 
 @pytest.mark.parametrize("title_line, season", [
@@ -204,7 +204,7 @@ def test_magnet_word_in_title_is_not_a_link():
 
 
 def test_magnet_stops_at_whitespace():
-    md = Message_data.prepare_message_data("x:\nФильм [2000, драма]\nmagnet:?xt=urn:btih:ABC&dn=x копировать\n")
+    md = parse_message("x:\nФильм [2000, драма]\nmagnet:?xt=urn:btih:ABC&dn=x копировать\n")
     assert md.magnet == "magnet:?xt=urn:btih:ABC&dn=x"
 
 
@@ -215,10 +215,10 @@ def test_year_not_taken_from_resolution():
 
 
 def test_title_line_without_colon_header():
-    md = Message_data.prepare_message_data(f"Матрица / The Matrix [1999, фантастика]\nmagnet:?xt=urn:btih:{'C' * 40}")
+    md = parse_message(f"Матрица / The Matrix [1999, фантастика]\nmagnet:?xt=urn:btih:{'C' * 40}")
     assert (md.title, md.alternative_title, md.year) == ("Матрица", "The Matrix", 1999)
 
 
 def test_empty_message():
-    md = Message_data.prepare_message_data(None)
+    md = parse_message(None)
     assert md.magnet is None and md.title is None
