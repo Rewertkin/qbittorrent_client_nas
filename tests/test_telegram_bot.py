@@ -159,3 +159,74 @@ def test_startup_reports_qb_login_problem(caplog):
     _, pipeline = build(settings, bot=MagicMock())
     startup_checks(settings, pipeline)
     assert "проверь QB_USER и QB_PASSWORD" in caplog.text
+
+
+# --- одно сообщение-статус ---------------------------------------------------
+import telebot  # noqa: E402
+
+from tests.conftest import FakeClock  # noqa: E402
+
+
+@pytest.fixture
+def status_bot():
+    bot = MagicMock()
+    counter = iter(range(100, 200))
+    bot.send_message.side_effect = lambda *a, **k: MagicMock(message_id=next(counter))
+    clock = FakeClock()
+    tg_bot = TelegramBot(bot, [USER_ID], wait_minutes=60, executor=SyncExecutor(), clock=clock)
+    return tg_bot, bot, clock
+
+
+T = ReplyTarget(1, 2)
+
+
+def test_progress_edits_one_status_message(status_bot):
+    tg_bot, bot, clock = status_bot
+    tg_bot.send(T, "Анализируем сообщение...")
+    clock.now = 1
+    tg_bot.send(T, "Получаем список файлов...")
+    clock.now = 10
+    tg_bot.send(T, "Торрент добавлен! Папка: /m")
+    assert bot.send_message.call_count == 1
+    assert [c.args[0] for c in bot.edit_message_text.call_args_list] == \
+        ["Получаем список файлов...", "Торрент добавлен! Папка: /m"]
+    assert bot.edit_message_text.call_args.kwargs["message_id"] == 100
+
+
+def test_late_event_sends_new_message_with_notification(status_bot):
+    """После 45 секунд - новое сообщение: правка в Telegram не дает уведомления"""
+    tg_bot, bot, clock = status_bot
+    tg_bot.send(T, "Получаем список файлов...")
+    clock.now = 61
+    tg_bot.offer_wait(T, "текст", "Не удалось получить список файлов торрента: X")
+    assert bot.send_message.call_count == 2
+    assert bot.send_message.call_args.kwargs["reply_markup"] is not None
+    clock.now = 70
+    tg_bot.send(T, "Ждем список файлов до 60 минут...")   # правка свежего сообщения с кнопкой
+    assert bot.edit_message_text.call_args.kwargs["message_id"] == 101
+
+
+def test_different_messages_have_own_statuses(status_bot):
+    tg_bot, bot, _ = status_bot
+    tg_bot.send(ReplyTarget(1, 2), "a")
+    tg_bot.send(ReplyTarget(1, 3), "b")
+    assert bot.send_message.call_count == 2
+    bot.edit_message_text.assert_not_called()
+
+
+def test_not_modified_is_ignored(status_bot):
+    tg_bot, bot, _ = status_bot
+    tg_bot.send(T, "a")
+    bot.edit_message_text.side_effect = telebot.apihelper.ApiTelegramException(
+        "editMessageText", "", {"error_code": 400, "description": "Bad Request: message is not modified"})
+    tg_bot.send(T, "a")
+    assert bot.send_message.call_count == 1
+
+
+def test_edit_failure_falls_back_to_new_message(status_bot):
+    tg_bot, bot, _ = status_bot
+    tg_bot.send(T, "a")
+    bot.edit_message_text.side_effect = telebot.apihelper.ApiTelegramException(
+        "editMessageText", "", {"error_code": 400, "description": "Bad Request: message to edit not found"})
+    tg_bot.send(T, "b")
+    assert bot.send_message.call_count == 2
