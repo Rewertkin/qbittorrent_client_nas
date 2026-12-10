@@ -24,7 +24,7 @@ def sanitize_name(name: str) -> str:
 @dataclass(frozen=True)
 class DownloadPlan:
     name: str                    # имя торрента в клиенте
-    path: str                    # папка для скачивания
+    path: Optional[str]          # папка для скачивания; None - папка qBittorrent по умолчанию
     tags: List[str] = field(default_factory=list)
 
 
@@ -39,18 +39,21 @@ def torrent_name(request: TorrentRequest, metadata: TorrentMetadata, id_suffix: 
 
 
 def plan_download(request: TorrentRequest, metadata: TorrentMetadata, id_suffix: Optional[str],
-                  default_path: str, movies_path: str, serials_path: str) -> DownloadPlan:
+                  default_path: Optional[str], movies_path: Optional[str],
+                  serials_path: Optional[str]) -> DownloadPlan:
+    """Незаданные папки: фильмы и сериалы - в default_path, default_path - в папку qBittorrent по умолчанию"""
     name = torrent_name(request, metadata, id_suffix)
 
     # без ID - в папку по умолчанию, с ID - в фильмы или сериалы
     if id_suffix:
-        base_path = serials_path if request.is_series else movies_path
+        base_path = (serials_path if request.is_series else movies_path) or default_path
     else:
         base_path = default_path
 
     if not metadata.has_root_folder:
         # папки верхнего уровня нет - создаем свою с нужным именем
-        return DownloadPlan(name=name, path=f'{base_path}/{name}')
+        # (без базовой папки qBittorrent положит ее в свою папку по умолчанию)
+        return DownloadPlan(name=name, path=f'{base_path}/{name}' if base_path else None)
 
     # папка есть - ее переименует скрипт пост-обработки по тегу с ID
     return DownloadPlan(name=name, path=base_path, tags=[id_suffix] if id_suffix else [])

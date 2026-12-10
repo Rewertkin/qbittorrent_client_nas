@@ -52,3 +52,15 @@ def test_metadata_flags(files, root, video):
 
 def test_sanitize_name():
     assert sanitize_name(' A: B/C?. ') == "A_ B_C_"
+
+
+# --- незаданные папки ---------------------------------------------------------
+def test_missing_movies_path_uses_default_path():
+    plan = plan_download(FILM, FLAT, "[tmdbid-1]", default_path="/d", movies_path=None, serials_path=None)
+    assert plan.path == "/d/Судьба человека (1959) [tmdbid-1]"
+
+
+def test_no_paths_at_all_uses_qbittorrent_default():
+    plan = plan_download(FILM, FLAT, "[tmdbid-1]", default_path=None, movies_path=None, serials_path=None)
+    assert plan.path is None
+    assert plan_download(FILM, IN_FOLDER, "[tmdbid-1]", None, None, None).path is None

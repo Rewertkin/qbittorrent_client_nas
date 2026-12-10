@@ -78,7 +78,8 @@ class TelegramBot:
             self.bot.edit_message_text(text, chat_id=target.chat_id, message_id=message_id,
                                        reply_markup=reply_markup)
             return True
-        except telebot.apihelper.ApiTelegramException as e:
+        except Exception as e:
+            # ошибки Telegram API и сети не должны ронять обработку
             if 'message is not modified' in str(e):
                 return True
             logger.warning("Не удалось изменить сообщение-статус, отправляю новое: %s", e)
@@ -89,7 +90,8 @@ class TelegramBot:
             sent = self.bot.send_message(target.chat_id, text, reply_markup=reply_markup,
                                          reply_parameters=types.ReplyParameters(message_id=target.message_id,
                                                                                 allow_sending_without_reply=True))
-        except telebot.apihelper.ApiTelegramException:
+        except Exception:
+            # ошибки Telegram API и сети (нет связи с api.telegram.org) не должны ронять обработку
             logger.exception("Ошибка при отправке сообщения в Telegram")
             return
         message_id = getattr(sent, 'message_id', None)
@@ -110,6 +112,15 @@ class TelegramBot:
         markup.add(types.InlineKeyboardButton(f"Подождать еще {minutes_text(self.wait_minutes)}",
                                               callback_data=WAIT_CALLBACK_PREFIX + offer_id))
         self.send(target, error_text, reply_markup=markup)
+
+    def notify_users(self, text: str):
+        """Сообщение всем пользователям с доступом (в личный чат с ботом)"""
+        for user_id in self.allowed_users:
+            try:
+                self.bot.send_message(user_id, text)
+            except Exception:
+                # например, нет связи с Telegram при старте: бот продолжает запуск
+                logger.exception("Не удалось отправить сообщение пользователю %s", user_id)
 
     # --- выполнение в пуле потоков -------------------------------------------
     def submit(self, target: ReplyTarget, fn, *args):

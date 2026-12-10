@@ -172,4 +172,4 @@ class Pipeline:
             result = self.qb.finish_wait(waited_hash, rename=plan.name, path=plan.path, tags=plan.tags)
         else:
             result = self.qb.add(request.magnet, rename=plan.name, path=plan.path, tags=plan.tags)
-        self.notifier.send(target, f"{result} Папка: {plan.path}")
+        self.notifier.send(target, f"{result} Папка: {plan.path or 'папка qBittorrent по умолчанию'}")

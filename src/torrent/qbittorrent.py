@@ -59,6 +59,15 @@ def describe_error(e: Exception, host: str = '', port='') -> str:
     return str(e) or type(e).__name__
 
 
+class _NotConfiguredClient:
+    """Заглушка, если адрес qBittorrent не задан: любой вызов дает понятную ошибку"""
+
+    def __getattr__(self, name):
+        def fail(*args, **kwargs):
+            raise TorrentError("не задан адрес qBittorrent (QB_HOST или addr в config.json)")
+        return fail
+
+
 class _LockedClient:
     """Методы клиента вызываются по одному: клиентом пользуются несколько потоков,
     а requests.Session и повторный вход в qBittorrent не рассчитаны на одновременные вызовы."""
@@ -79,19 +88,24 @@ class _LockedClient:
 
 
 class QBittorrent:
-    def __init__(self, host: str, port: int, username: Optional[str], password: Optional[str], client=None):
+    def __init__(self, host: Optional[str], port: Optional[int], username: Optional[str],
+                 password: Optional[str], client=None):
         self.host = host
         self.port = port
         self._has_credentials = bool(username and password)
-        # клиент не подключается к qBittorrent при создании, только при первом запросе
-        self._client = _LockedClient(client or qbittorrentapi.Client(
-            host=host, port=port, username=username, password=password))
+        if client is None:
+            # клиент не подключается к qBittorrent при создании, только при первом запросе
+            client = qbittorrentapi.Client(host=host, port=port, username=username, password=password) \
+                if host else _NotConfiguredClient()
+        self._client = _LockedClient(client)
 
     def describe_error(self, e: Exception) -> str:
         return describe_error(e, self.host, self.port)
 
     def check_connection(self) -> str:
         """Проверить вход в qBittorrent. Возвращает версию qBittorrent."""
+        if not self.host:
+            raise TorrentError("не задан адрес qBittorrent (QB_HOST или addr в config.json)")
         if not self._has_credentials:
             raise qbittorrentapi.LoginFailed("Не заданы QB_USER/QB_PASSWORD")
         self._client.auth_log_in()
