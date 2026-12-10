@@ -1,7 +1,7 @@
 """Метаданные торрента: имя и список файлов"""
 import os
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 VIDEO_EXTENSIONS = {
     ".avi", ".mkv", ".mp4", ".mov", ".wmv", ".flv", ".webm", ".mpg", ".mpeg", ".ts", ".m2ts",
@@ -27,6 +27,11 @@ class TorrentMetadata:
     def has_root_folder(self) -> bool:
         """Все файлы лежат в папке верхнего уровня. Если хоть один файл вне папки - нет."""
         return bool(self.files) and all('/' in f.path for f in self.files)
+
+    @property
+    def root_folder(self) -> Optional[str]:
+        """Имя папки верхнего уровня торрента, если все файлы лежат в ней"""
+        return self.files[0].path.split('/', 1)[0] if self.has_root_folder else None
 
     @property
     def has_video(self) -> bool:

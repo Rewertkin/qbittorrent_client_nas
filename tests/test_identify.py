@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 
 import requests
 
-from src.identify import KinopoiskProvider, TmdbProvider, create_provider
+from src.identify import FoundTitle, KinopoiskProvider, TmdbProvider, create_provider
 from src.parsing import TorrentRequest
 from tests.conftest import make_settings, tmdb_response
 
@@ -175,3 +175,23 @@ def test_kinopoisk_filters_series_flag(message_serials_gto):
     provider, _ = kp_provider([{"id": 1, "year": 1999, "isSeries": False, "name": "x"},
                                {"id": 2, "year": 1999, "isSeries": True, "name": "y"}])
     assert provider.find_id(message_serials_gto) == 2
+
+
+
+# --- год начала показа для папки сериала -------------------------------------
+def test_tmdb_series_start_year(message_serials_gto):
+    provider, _ = tmdb([{"id": 2, "name": "GTO", "original_name": "GTO: Great Teacher Onizuka",
+                         "first_air_date": "1999-06-30"}])
+    assert provider.find(message_serials_gto) == FoundTitle(2, 1999)
+
+
+def test_tmdb_movie_year():
+    provider, _ = tmdb([{"id": 7, "title": "Судьба человека", "release_date": "1959-04-12"}])
+    assert provider.find(SUDBA) == FoundTitle(7, 1959)
+
+
+def test_kinopoisk_series_start_year():
+    office = TorrentRequest(title="Офис", alternative_title="The Office", year=2006, season="3", season_number=3)
+    provider, _ = kp_provider([{"id": 9, "year": 2006, "isSeries": True, "name": "Офис",
+                                "releaseYears": [{"start": 2005, "end": 2013}]}])
+    assert provider.find(office) == FoundTitle(9, 2005)

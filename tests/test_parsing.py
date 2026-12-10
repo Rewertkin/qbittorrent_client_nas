@@ -309,3 +309,23 @@ def test_kinozal_variants(title_line, expected):
 ])
 def test_series_marks(title_line):
     assert parse_title(title_line).is_series
+
+
+
+# 5. Один сезон или несколько: от этого зависит подпапка Season NN
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize("title_line, season, number", [
+    ("Офис / The Office / 3 сезон (Реж) [2006, США]", "3", 3),
+    ("Шоу / Show [2019, S02E05, WEB]", "2", 2),
+    ("Поколение убийц / Generation Kill / Сезон: 1 / Серии: 1-7 из 7 (Р) [2008, США]", "1", 1),
+    ("Тьма (1 сезон: 1-10 серии из 10) / Dark / 2017 / ПМ", "1", 1),
+    ("Тьма (2 сезон: 1-8 серии из 8) / Dark / 2019 / ПМ", "2", 2),
+    ("Офис (1-9 сезоны: 1-201 серии из 201) / The Office / 2005-2013 / ПМ", "1", None),
+    ("Шоу / Show / Сезоны: 1-3 (Р) [2019, WEB]", "1", None),
+    ("Шоу / Show [2019, S01-S03, WEB]", "1", None),
+    ("А / B [TV+Special] [64+4 из 64+4] [2009, x]", "1", None),
+    ("Фильм / Film (Р) [2000, драма]", None, None),
+])
+def test_single_season_number(title_line, season, number):
+    md = parse_message(f"h:\n{title_line}\nmagnet:?xt=urn:btih:{'A' * 40}")
+    assert (md.season, md.season_number) == (season, number)

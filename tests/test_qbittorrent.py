@@ -152,3 +152,23 @@ def test_without_host_gives_clear_error():
     with pytest.raises(TorrentError, match="QB_HOST"):
         qb.start_wait(MAGNET)
     assert "QB_HOST" in qb.add(MAGNET)
+
+
+
+def test_finish_wait_renames_root_folder_before_moving():
+    qb, client = make()
+    order = []
+    client.torrents_rename_folder.side_effect = lambda **k: order.append("rename_folder")
+    client.torrents_set_location.side_effect = lambda **k: order.append("set_location")
+    qb.finish_wait(HASH, rename="Film (2000) [tmdbid-1]", path="/m", root_folder="Film.2000.BDRip",
+                   rename_root_to="Film (2000) [tmdbid-1]")
+    client.torrents_rename_folder.assert_called_once_with(torrent_hash=HASH, old_path="Film.2000.BDRip",
+                                                          new_path="Film (2000) [tmdbid-1]")
+    assert order == ["rename_folder", "set_location"]
+    client.torrents_add_tags.assert_not_called()
+
+
+def test_finish_wait_without_root_rename():
+    qb, client = make()
+    qb.finish_wait(HASH, rename="x", path="/d", root_folder="pycharm_2026RC4", rename_root_to=None)
+    client.torrents_rename_folder.assert_not_called()

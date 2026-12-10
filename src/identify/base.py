@@ -1,7 +1,14 @@
 """Общий интерфейс поставщиков ID фильмов и сериалов"""
-from typing import Protocol
+from dataclasses import dataclass
+from typing import Optional, Protocol
 
 from ..parsing import TorrentRequest
+
+
+@dataclass(frozen=True)
+class FoundTitle:
+    id: int
+    year: Optional[int] = None   # год выхода фильма / начала показа сериала по данным поставщика
 
 
 class IdProvider(Protocol):
@@ -10,6 +17,9 @@ class IdProvider(Protocol):
 
     def is_configured(self) -> bool:
         """Задан ли токен"""
+
+    def find(self, request: TorrentRequest) -> Optional[FoundTitle]:
+        """Найденный фильм/сериал или None"""
 
     def find_id(self, request: TorrentRequest) -> int:
         """ID фильма/сериала или 0, если не найден"""
