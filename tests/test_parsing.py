@@ -329,3 +329,53 @@ def test_series_marks(title_line):
 def test_single_season_number(title_line, season, number):
     md = parse_message(f"h:\n{title_line}\nmagnet:?xt=urn:btih:{'A' * 40}")
     assert (md.season, md.season_number) == (season, number)
+
+
+
+# 6. nnmclub: год в круглых скобках
+# -----------------------------------------------------------------------------
+MESSAGE_NNMCLUB_EMILY = """[19] #1434536 [nnmclub], 2021-09-04:
+Эмили в Париже / Emily in Paris (2020) WEB-DLRip [H.264/1080p-LQ] (сезон 1, серии 1-10 из 10) LostFilm
+
+❔(неизв.) | 11.9 GB | [[список файлов]](https://download.exfreedomist.com/files/ed78145092d33df6a896bd53e78c70cc40c2e371)
+
+
+```
+magnet:?xt=urn:btih:ed78145092d33df6a896bd53e78c70cc40c2e371&dn=nnmclub-topic-1434536
+```
+
+
+
+[Открыть magnet](https://download.exfreedomist.com/r/QSXX66TAYY3DEKIQJPJEG6FHHU)
+или получить .torrent: /tr_1be9d
+
+Оценить:
+👍: /g_3584c5 | 👎🏿: /r_3584c5
+
+В закладки: /mka_bc72a
+
+cправка: /help, настройки: /settings
+"""
+
+
+def test_nnmclub_series():
+    md = parse_message(MESSAGE_NNMCLUB_EMILY)
+    assert (md.title, md.alternative_title, md.year) == ("Эмили в Париже", "Emily in Paris", 2020)
+    assert (md.season, md.season_number) == ("1", 1)
+    assert md.magnet == "magnet:?xt=urn:btih:ed78145092d33df6a896bd53e78c70cc40c2e371&dn=nnmclub-topic-1434536"
+
+
+@pytest.mark.parametrize("title_line, expected", [
+    ("Матрица / The Matrix (1999) BDRip 1080p", ("Матрица", "The Matrix", 1999, None)),
+    ("Матрица / The Matrix (Вачовски / Wachowski) (1999) BDRip", ("Матрица", "The Matrix", 1999, None)),
+    ("Тьма / Dark (2019) WEB-DL [1080p] (сезон 2, серии 1-8 из 8) LostFilm", ("Тьма", "Dark", 2019, 2)),
+])
+def test_nnmclub_variants(title_line, expected):
+    md = parse_message(f"[1] #1 [nnmclub], 2021-01-01:\n{title_line}\nmagnet:?xt=urn:btih:{'A' * 40}\n")
+    assert (md.title, md.alternative_title, md.year, md.season_number) == expected
+
+
+def test_rutracker_bracket_year_wins_over_parentheses():
+    """В названии rutracker бывает год в скобках, но основной - в [год, ...]"""
+    md = parse_title("Кинг-Конг (1933) / King Kong (Реж) [2005, США, приключения]")
+    assert md.year == 2005
