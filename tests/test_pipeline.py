@@ -160,3 +160,16 @@ def test_start_wait_error_reported(env):
                                      (21, "21 минуту"), (22, "22 минуты"), (60, "60 минут")])
 def test_minutes_text(n, text):
     assert minutes_text(n) == text
+
+
+
+def test_result_and_id_are_logged(env, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    pipeline, qb, provider, _, clock = env
+    provider.name = "TMDB"
+    qb.try_get_files.return_value = FILES
+    pipeline.handle_message(TARGET, TEXT)
+    run(pipeline, clock, [0])
+    assert "TMDB: найден ID 25927" in caplog.text
+    assert "Итог: Торрент добавлен!" in caplog.text and "/mnt/media/Movies/" in caplog.text

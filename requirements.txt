@@ -2,3 +2,4 @@ pyTelegramBotAPI==4.32.0
 python-dotenv==1.2.2
 qbittorrent_api==2025.4.0
 Requests==2.33.0
+tzdata==2026.6

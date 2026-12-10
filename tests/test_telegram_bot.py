@@ -188,7 +188,7 @@ def test_main_starts_with_empty_settings(monkeypatch):
     bot = MagicMock()
     monkeypatch.setattr(app, "load_settings", lambda: load_settings({"TG_BOT_TOKEN": "1:a", "ALLOWED_USERS": "7"},
                                                                     config_path=None))
-    monkeypatch.setattr(app, "setup_logging", lambda f: None)
+    monkeypatch.setattr(app, "setup_logging", lambda *a, **k: None)
     monkeypatch.setattr(app.telebot, "TeleBot", lambda *a, **k: bot)
     app.main()
     bot.infinity_polling.assert_called_once()
@@ -201,7 +201,7 @@ def test_main_without_token_waits_instead_of_crashing(monkeypatch, caplog):
     from src.settings import load_settings
     waited = []
     monkeypatch.setattr(app, "load_settings", lambda: load_settings({}, config_path=None))
-    monkeypatch.setattr(app, "setup_logging", lambda f: None)
+    monkeypatch.setattr(app, "setup_logging", lambda *a, **k: None)
     monkeypatch.setattr(app, "wait_forever", lambda: waited.append(True))
     app.main()
     assert waited == [True]
@@ -285,6 +285,29 @@ def test_network_error_on_startup_message_does_not_stop_bot():
     bot = MagicMock()
     bot.send_message.side_effect = requests.exceptions.ConnectionError("нет связи с api.telegram.org")
     tg_bot, _ = build(make_settings(allowed_users=(1, 2)), bot=bot)
+    tg_bot._sleep = lambda delay: None
     tg_bot.notify_users("текст")          # не бросает исключение
     tg_bot.send(ReplyTarget(1, 2), "a")   # и обычные ответы тоже
-    assert bot.send_message.call_count == 3
+    assert bot.send_message.call_count == 9   # по 3 попытки на каждое из 3 сообщений
+
+
+def test_send_retries_after_ssl_error():
+    """Как в логе 19:08: SSLEOFError при отправке - со второй попытки сообщение уходит"""
+    import requests
+    bot = MagicMock()
+    bot.send_message.side_effect = [requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING"),
+                                    MagicMock(message_id=5)]
+    delays = []
+    tg_bot = TelegramBot(bot, [USER_ID], wait_minutes=60, executor=SyncExecutor(), sleep=delays.append)
+    tg_bot.send(ReplyTarget(1, 2), "Анализируем сообщение...")
+    assert bot.send_message.call_count == 2
+    assert delays == [1]
+
+
+def test_api_errors_are_not_retried():
+    bot = MagicMock()
+    bot.send_message.side_effect = telebot.apihelper.ApiTelegramException(
+        "sendMessage", "", {"error_code": 400, "description": "Bad Request: chat not found"})
+    tg_bot = TelegramBot(bot, [USER_ID], wait_minutes=60, executor=SyncExecutor(), sleep=lambda d: None)
+    tg_bot.send(ReplyTarget(1, 2), "a")
+    assert bot.send_message.call_count == 1

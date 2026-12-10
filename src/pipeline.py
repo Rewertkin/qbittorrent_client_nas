@@ -154,7 +154,11 @@ class Pipeline:
         if not metadata.has_video:
             return None
         film_id = self.provider.find_id(request)
-        return self.provider.suffix(film_id) if film_id > 0 else None
+        if film_id > 0:
+            logger.info("%s: найден ID %s для %r (%s)", self.provider.name, film_id, request.title, request.year)
+            return self.provider.suffix(film_id)
+        logger.info("%s: ID не найден для %r (%s)", self.provider.name, request.title, request.year)
+        return None
 
     def download(self, target: ReplyTarget, request: TorrentRequest, metadata: TorrentMetadata,
                  waited_hash: Optional[str] = None):
@@ -172,4 +176,6 @@ class Pipeline:
             result = self.qb.finish_wait(waited_hash, rename=plan.name, path=plan.path, tags=plan.tags)
         else:
             result = self.qb.add(request.magnet, rename=plan.name, path=plan.path, tags=plan.tags)
-        self.notifier.send(target, f"{result} Папка: {plan.path or 'папка qBittorrent по умолчанию'}")
+        folder = plan.path or 'папка qBittorrent по умолчанию'
+        logger.info("Итог: %s Имя: %r, папка: %s, теги: %s", result, plan.name, folder, plan.tags)
+        self.notifier.send(target, f"{result} Папка: {folder}")

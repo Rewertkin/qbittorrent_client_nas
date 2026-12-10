@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, Optional, Tuple
 
+import requests
 import telebot
 from telebot import types
 
@@ -28,6 +29,8 @@ WAIT_CALLBACK_PREFIX = "wait:"
 # пересланный пост с картинкой: текст лежит в подписи (caption)
 CONTENT_TYPES = ['text', 'photo', 'video', 'document', 'animation']
 STATUS_EDIT_WINDOW_SECONDS = 45   # позже - новое сообщение с уведомлением вместо правки
+SEND_RETRY_DELAYS = (1, 3)        # повторы отправки при сбое сети: через 1 и еще через 3 секунды
+NETWORK_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Timeout)  # SSLError тоже здесь
 MAX_TRACKED_STATUSES = 500        # сколько сообщений-статусов помнить
 
 
@@ -41,7 +44,7 @@ class WaitOffer:
 class TelegramBot:
     def __init__(self, bot: telebot.TeleBot, allowed_users: Iterable[int], wait_minutes: int,
                  executor: Optional[ThreadPoolExecutor] = None, max_workers: int = 8,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self.bot = bot
         self.allowed_users = set(allowed_users)
         self.wait_minutes = wait_minutes
@@ -54,6 +57,7 @@ class TelegramBot:
         self._statuses: "OrderedDict[ReplyTarget, Tuple[int, float]]" = OrderedDict()
         self._status_lock = threading.Lock()
         self._clock = clock
+        self._sleep = sleep
 
         bot.register_message_handler(self.on_message, content_types=CONTENT_TYPES, func=lambda m: True)
         bot.register_callback_query_handler(
@@ -85,11 +89,22 @@ class TelegramBot:
             logger.warning("Не удалось изменить сообщение-статус, отправляю новое: %s", e)
             return False
 
+    def _with_retry(self, fn, *args, **kwargs):
+        """Вызов Telegram API с повторами при сбое сети (SSL EOF, обрыв соединения, таймаут)"""
+        for delay in SEND_RETRY_DELAYS:
+            try:
+                return fn(*args, **kwargs)
+            except NETWORK_ERRORS as e:
+                logger.warning("Сбой связи с Telegram, повтор через %s с: %s", delay, type(e).__name__)
+                self._sleep(delay)
+        return fn(*args, **kwargs)
+
     def _send_new(self, target: ReplyTarget, text: str, reply_markup):
         try:
-            sent = self.bot.send_message(target.chat_id, text, reply_markup=reply_markup,
-                                         reply_parameters=types.ReplyParameters(message_id=target.message_id,
-                                                                                allow_sending_without_reply=True))
+            sent = self._with_retry(
+                self.bot.send_message, target.chat_id, text, reply_markup=reply_markup,
+                reply_parameters=types.ReplyParameters(message_id=target.message_id,
+                                                       allow_sending_without_reply=True))
         except Exception:
             # ошибки Telegram API и сети (нет связи с api.telegram.org) не должны ронять обработку
             logger.exception("Ошибка при отправке сообщения в Telegram")
@@ -117,7 +132,7 @@ class TelegramBot:
         """Сообщение всем пользователям с доступом (в личный чат с ботом)"""
         for user_id in self.allowed_users:
             try:
-                self.bot.send_message(user_id, text)
+                self._with_retry(self.bot.send_message, user_id, text)
             except Exception:
                 # например, нет связи с Telegram при старте: бот продолжает запуск
                 logger.exception("Не удалось отправить сообщение пользователю %s", user_id)

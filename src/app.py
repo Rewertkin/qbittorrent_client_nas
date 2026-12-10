@@ -70,7 +70,8 @@ def wait_forever():
 
 def main():
     settings = load_settings()
-    setup_logging(settings.log_file)
+    setup_logging(settings.log_file,
+                  secrets=(settings.tg_bot_token, settings.qb_password, settings.tmdb_api, settings.kinopoisk_api))
     logger.info("Логирование запущено")
 
     if not settings.tg_bot_token:
