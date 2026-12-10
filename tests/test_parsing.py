@@ -222,3 +222,90 @@ def test_title_line_without_colon_header():
 def test_empty_message():
     md = parse_message(None)
     assert md.magnet is None and md.title is None
+
+
+
+# 4. Сообщения из реальной работы бота
+# -----------------------------------------------------------------------------
+MESSAGE_FMA = """[3] #5581606 [rutracker], 2025-11-30:
+Стальной алхимик: Братство (ТВ-2) / Hagane No Renkinjutsushi / Fullmetal Alchemist: Brotherhood [TV+Special] [64+4 из 64+4] [RUS(int)] [2009, приключения, фэнтези, драма, сёнэн, BDRip] [1080p]
+
+✅ (проверено) | 49.4 GB | [[список файлов]](https://download.exfreedomist.com/files/267748C9F093A6F5907B82665618BDB728D7695B)
+
+
+```
+magnet:?xt=urn:btih:267748C9F093A6F5907B82665618BDB728D7695B&tr=http%3A%2F%2Fbt4.t-ru.org%2Fann%3Fmagnet&dn=rutracker-topic-5581606
+```
+
+
+
+[Открыть magnet](https://download.exfreedomist.com/r/CCRSUOLSPH7FAD3OUMEJMBUHQY)
+или получить .torrent: /tr_cde05
+
+Оценить:
+👍: /g_15451a | 🖕🏻: /r_15451a
+
+В закладки: /mka_737d6
+
+cправка: /help, [F.A.Q.](https://exfreedomist.com/a/faq)
+"""
+
+MESSAGE_KINOZAL_DEAR_SANTA = """[6] #2064882 [kinozal], 2024-12-01:
+Дорогой Санта / Dear Santa / 2024 / ПМ / WEB-DL (1080p)
+
+❔(неизв.) | 6.99 GB | [[список файлов]](https://download.exfreedomist.com/files/EBE27543A75A1B0C0F7948E62E524D004C0E65EF)
+
+
+```
+magnet:?xt=urn:btih:EBE27543A75A1B0C0F7948E62E524D004C0E65EF&dn=kinozal-topic-2064882
+```
+
+
+
+[Открыть magnet](https://download.exfreedomist.com/r/YCBTYMB3QO7STBVHB33SDAXXPU)
+или получить .torrent: /tr_0493e
+
+Оценить:
+🆗: /g_41cb2d | 👎🏿: /r_41cb2d
+
+В закладки: /mka_a452e
+
+cправка: /help, настройки: /settings
+"""
+
+
+def test_anime_series_with_tv_marks():
+    """[TV+Special] [64+4 из 64+4] - сериал; (ТВ-2) - не сезон и не часть названия для поиска"""
+    md = parse_message(MESSAGE_FMA)
+    assert md.is_series
+    assert md.title == "Стальной алхимик: Братство"
+    assert md.alternative_title == "Fullmetal Alchemist: Brotherhood"
+    assert md.titles == ["Стальной алхимик: Братство", "Hagane No Renkinjutsushi", "Fullmetal Alchemist: Brotherhood"]
+    assert md.year == 2009
+    assert md.magnet.startswith("magnet:?xt=urn:btih:267748C9F093A6F5907B82665618BDB728D7695B")
+
+
+def test_kinozal_movie():
+    md = parse_message(MESSAGE_KINOZAL_DEAR_SANTA)
+    assert (md.title, md.alternative_title, md.year, md.season) == ("Дорогой Санта", "Dear Santa", 2024, None)
+    assert md.magnet == "magnet:?xt=urn:btih:EBE27543A75A1B0C0F7948E62E524D004C0E65EF&dn=kinozal-topic-2064882"
+
+
+@pytest.mark.parametrize("title_line, expected", [
+    ("Офис (1-9 сезоны: 1-201 серии из 201) / The Office / 2005-2013 / ПМ (Кураж-Бамбей) / WEB-DL (1080p)",
+     ("Офис", "The Office", 2005, True)),
+    ("Тьма (1 сезон: 1-10 серии из 10) / Dark / 2017 / ПМ / WEBRip (1080p)", ("Тьма", "Dark", 2017, True)),
+    ("Матрица / The Matrix / 1999 / ДБ, АП (Гаврилов) / BDRip (1080p)", ("Матрица", "The Matrix", 1999, False)),
+])
+def test_kinozal_variants(title_line, expected):
+    md = parse_message(f"[1] #1 [kinozal], 2024-01-01:\n{title_line}\nmagnet:?xt=urn:btih:{'A' * 40}\n")
+    assert (md.title, md.alternative_title, md.year, md.is_series) == expected
+
+
+@pytest.mark.parametrize("title_line", [
+    "Сериал / Show [TV] [2010, драма]",
+    "Сериал / Show [1-12 из 24] [2010, драма]",
+    "Сериал / Show [TV+OVA] [26+2 из 26+2] [2010, драма]",
+])
+def test_series_marks(title_line):
+    assert parse_title(title_line).is_series

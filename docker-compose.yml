@@ -4,6 +4,8 @@ services:
     container_name: qbitt_telegram_bot
     restart: unless-stopped
     environment:
+      # часовой пояс времени в логе
+      - TZ=${TZ:-Europe/Moscow}
       # обязательные секреты - задаются в Portainer (Environment variables)
       - TG_BOT_TOKEN=${TG_BOT_TOKEN}
       - ALLOWED_USERS=${ALLOWED_USERS}
