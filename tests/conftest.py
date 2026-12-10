@@ -3,6 +3,7 @@ import os
 
 # токен-заглушка, чтобы src.main можно было импортировать в тестах
 os.environ.setdefault("TG_BOT_TOKEN", "123456:test")
+os.environ.setdefault("TMDB_API", "test-token")
 import pytest
 from unittest.mock import MagicMock
 from src.message_tools import Message_data

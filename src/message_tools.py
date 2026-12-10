@@ -70,10 +70,13 @@ def has_latin(text: str) -> bool:
 
 
 def normalize_title(text: Optional[str]) -> str:
-    """Название для сравнения: без регистра, ё = е, лишние пробелы убраны"""
+    """Название для сравнения: без регистра и знаков препинания, ё = е, лишние пробелы убраны.
+    'The Way, Way Back' и 'The Way Way Back' считаются одинаковыми."""
     if not text:
         return ''
-    return ' '.join(text.casefold().replace('ё', 'е').split())
+    text = text.casefold().replace('ё', 'е')
+    text = re.sub(r'[^\w\s]', ' ', text)
+    return ' '.join(text.split())
 
 
 def split_titles(text_before_year: str) -> List[str]:
