@@ -39,6 +39,9 @@ class Notifier(Protocol):
     def offer_wait(self, target: ReplyTarget, message_text: str, error_text: str) -> None:
         """Сообщение об ошибке получения файлов с кнопкой "Подождать еще" """
 
+    def send_result(self, target: ReplyTarget, result: str, location: str) -> None:
+        """Итог добавления торрента и папка, куда он скачивается"""
+
 
 def minutes_text(n: int) -> str:
     """'1 минуту', '2 минуты', '60 минут'"""
@@ -181,4 +184,4 @@ class Pipeline:
             # торрент добавлен не ботом и уже есть в клиенте - qBittorrent его не добавит повторно
             result = self.qb.add(request.magnet, rename=plan.name, path=plan.path)
         logger.info("Итог: %s Имя: %r, файлы: %s", result, plan.name, plan.location)
-        self.notifier.send(target, f"{result} Папка: {plan.location}")
+        self.notifier.send_result(target, result, plan.location)

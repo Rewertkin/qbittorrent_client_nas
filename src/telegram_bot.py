@@ -8,6 +8,7 @@
 поэтому если событие случилось позже STATUS_EDIT_WINDOW_SECONDS (истекла минута
 ожидания, закончилось долгое ожидание), бот присылает новое сообщение.
 """
+import html
 import logging
 import threading
 import time
@@ -67,20 +68,26 @@ class TelegramBot:
         self.pipeline = pipeline
 
     # --- Notifier ------------------------------------------------------------
-    def send(self, target: ReplyTarget, text: str, reply_markup=None):
+    def send(self, target: ReplyTarget, text: str, reply_markup=None, parse_mode: Optional[str] = None):
         """Показать пользователю текст: правкой сообщения-статуса или новым сообщением.
         Ошибки Telegram API логируются и не роняют обработку."""
         with self._status_lock:
             status = self._statuses.get(target)
         if status and self._clock() - status[1] <= STATUS_EDIT_WINDOW_SECONDS:
-            if self._edit(target, status[0], text, reply_markup):
+            if self._edit(target, status[0], text, reply_markup, parse_mode):
                 return
-        self._send_new(target, text, reply_markup)
+        self._send_new(target, text, reply_markup, parse_mode)
 
-    def _edit(self, target: ReplyTarget, message_id: int, text: str, reply_markup) -> bool:
+    def send_result(self, target: ReplyTarget, result: str, location: str):
+        """Итог и папка. Путь - моноширинным шрифтом: иначе Telegram превращает
+        части пути вроде "/Season" в команды бота"""
+        self.send(target, f"{html.escape(result)}\nПапка: <code>{html.escape(location)}</code>", parse_mode='HTML')
+
+    def _edit(self, target: ReplyTarget, message_id: int, text: str, reply_markup,
+              parse_mode: Optional[str] = None) -> bool:
         try:
             self.bot.edit_message_text(text, chat_id=target.chat_id, message_id=message_id,
-                                       reply_markup=reply_markup)
+                                       reply_markup=reply_markup, parse_mode=parse_mode)
             return True
         except Exception as e:
             # ошибки Telegram API и сети не должны ронять обработку
@@ -99,10 +106,10 @@ class TelegramBot:
                 self._sleep(delay)
         return fn(*args, **kwargs)
 
-    def _send_new(self, target: ReplyTarget, text: str, reply_markup):
+    def _send_new(self, target: ReplyTarget, text: str, reply_markup, parse_mode: Optional[str] = None):
         try:
             sent = self._with_retry(
-                self.bot.send_message, target.chat_id, text, reply_markup=reply_markup,
+                self.bot.send_message, target.chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode,
                 reply_parameters=types.ReplyParameters(message_id=target.message_id,
                                                        allow_sending_without_reply=True))
         except Exception:

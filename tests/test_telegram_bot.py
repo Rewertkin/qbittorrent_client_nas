@@ -311,3 +311,28 @@ def test_api_errors_are_not_retried():
     tg_bot = TelegramBot(bot, [USER_ID], wait_minutes=60, executor=SyncExecutor(), sleep=lambda d: None)
     tg_bot.send(ReplyTarget(1, 2), "a")
     assert bot.send_message.call_count == 1
+
+
+
+def test_result_path_is_code_so_season_is_not_a_command(status_bot):
+    """Без форматирования Telegram делает из "/Season" ссылку-команду"""
+    tg_bot, bot, _ = status_bot
+    tg_bot.send_result(T, "Торрент добавлен!", "/mnt/media/Serials/Эмили в Париже (2020) [tmdbid-82596]/Season 04")
+    kwargs = bot.send_message.call_args.kwargs
+    assert kwargs["parse_mode"] == "HTML"
+    assert bot.send_message.call_args.args[1] == (
+        "Торрент добавлен!\nПапка: <code>/mnt/media/Serials/Эмили в Париже (2020) [tmdbid-82596]/Season 04</code>")
+
+
+def test_result_html_escaped(status_bot):
+    tg_bot, bot, _ = status_bot
+    tg_bot.send_result(T, "Ошибка <qb>", "/m/Tom & Jerry <1>")
+    assert bot.send_message.call_args.args[1] == "Ошибка &lt;qb&gt;\nПапка: <code>/m/Tom &amp; Jerry &lt;1&gt;</code>"
+
+
+def test_result_edits_status_with_html(status_bot):
+    tg_bot, bot, clock = status_bot
+    tg_bot.send(T, "Подготавливаем torrent к скачиванию...")
+    clock.now = 5
+    tg_bot.send_result(T, "Торрент добавлен!", "/m/Film")
+    assert bot.edit_message_text.call_args.kwargs["parse_mode"] == "HTML"
