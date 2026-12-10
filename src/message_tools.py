@@ -5,8 +5,57 @@ def correct_forbidden_characters(folder_name):
     """проверяем и убираем в наименование запрещенные символы"""
     forbidden_characters_regex = r'[<>:"/\\|?*\x00-\x1F]'
     sanitized_name = re.sub(forbidden_characters_regex, '_', folder_name)
-    sanitized_name = sanitized_name.lstrip(".").rstrip(".")
+    # точки и пробелы по краям имени плохо работают в Windows и по SMB
+    sanitized_name = sanitized_name.strip(". ")
     return sanitized_name
+
+# magnet ссылка: строгий шаблон, чтобы слово "magnet" в названии не принималось за ссылку
+MAGNET_REGEX = re.compile(r'magnet:\?[^\s<>"\'`]+', re.IGNORECASE)
+
+# год: 4 цифры сразу после '[' в диапазоне 1900-2099 (а не, например, [1080p])
+YEAR_REGEX = re.compile(r'\[((?:19|20)\d{2})\b')
+
+# признаки сериала, по порядку проверки. Группа 1 - номер сезона, если он есть
+SEASON_PATTERNS = [
+    re.compile(r'\bS(\d{1,2})(?:E\d{1,3})?\b', re.IGNORECASE),                            # S02, S02E05
+    re.compile(r'\b(?:сезоны?|seasons?)\s*:?\s*(\d+)', re.IGNORECASE),                       # Сезон: 1, Season 2
+    re.compile(r'\b(\d+)\s*(?:-?й\s+)?(?:сезон|сезона|сезоны)\b', re.IGNORECASE),            # 3 сезон, 1-й сезон
+]
+# серии без номера сезона: [43 из 43], "Серии: 1-10 из 10" - считаем первым сезоном
+EPISODES_PATTERNS = [
+    re.compile(r'\[\s*(\d+)\s+из\s+\1\s*(?:\]|,)'),
+    re.compile(r'\bсери[ияй]\s*:?\s*\d+(?:\s*-\s*\d+)?\s+из\s+\d+', re.IGNORECASE),
+    re.compile(r'\bepisodes?\s*:?\s*\d+(?:\s*-\s*\d+)?\s+(?:of|из)\s+\d+', re.IGNORECASE),
+]
+
+
+def find_season(title_string: str) -> Optional[str]:
+    """Номер сезона из строки заголовка; "1", если есть только признаки серий; None для фильма"""
+    for pattern in SEASON_PATTERNS:
+        match = pattern.search(title_string)
+        if match:
+            return str(int(match.group(1)))
+    for pattern in EPISODES_PATTERNS:
+        if pattern.search(title_string):
+            return "1"
+    return None
+
+
+def find_title_line(message_text: str) -> Optional[str]:
+    """Строка с названием: первая строка с годом в квадратных скобках,
+    иначе строка после заголовка, заканчивающегося на ':'"""
+    for line in message_text.splitlines():
+        if YEAR_REGEX.search(line) and not MAGNET_REGEX.search(line):
+            return line.strip()
+
+    lines = message_text.splitlines()
+    for i, line in enumerate(lines[:-1]):
+        if line.rstrip().endswith(':'):
+            candidate = lines[i + 1].strip()
+            if candidate and not MAGNET_REGEX.search(candidate):
+                return candidate
+    return None
+
 
 # Сегменты вида "Сезон: 1", "Серии: 1-7 из 7" - это не названия
 NOT_TITLE_SEGMENT_REGEX = re.compile(r'^(?:сезон|сезоны|серии|серия|season|seasons|episodes?)\b', re.IGNORECASE)
@@ -81,119 +130,28 @@ class Message_data:
 
 
     @classmethod
-    def prepare_message_data(cls, message_text: str) -> 'Message_data': # Явно указываем тип возврата
-        """ получение данных из сообщения и создание нового экземпляра Message_data"""
-        # Инициализируем переменные для хранения найденных значений
-        parsed_magnet: Optional[str] = None
-        parsed_title: Optional[str] = None
-        parsed_alternative_title: Optional[str] = None
-        parsed_year: Optional[int] = None
-        parsed_season: Optional[str] = None
-        parsed_titles: List[str] = []
-        title_string: Optional[str] = None # Инициализируем title_string
+    def prepare_message_data(cls, message_text: Optional[str]) -> 'Message_data':
+        """Получение данных из сообщения и создание нового экземпляра Message_data"""
+        message_text = message_text or ''
 
-        # найдем магнет ссылку
-        magnet_start = message_text.find('magnet')
-        if magnet_start != -1:
-            magnet_end_newline = message_text.find('\n', magnet_start)
-            if magnet_end_newline == -1:
-                magnet_finish = len(message_text)
-            else:
-                magnet_finish = magnet_end_newline
-            parsed_magnet = message_text[magnet_start:magnet_finish].strip()
+        magnet_match = MAGNET_REGEX.search(message_text)
+        magnet = magnet_match.group(0) if magnet_match else None
 
-        # найдем строку с названием фильма/торрента:
-        first_line_end = message_text.find(":\n")
-        if first_line_end == -1:
-            # Если нет заголовка, возвращаем экземпляр с теми данными, что уже могли найти (например, magnet)
-            return cls(
-                magnet=parsed_magnet,
-                title=parsed_title,
-                alternative_title=parsed_alternative_title,
-                year=parsed_year,
-                season=parsed_season
-            )
+        title_string = find_title_line(message_text)
+        if not title_string:
+            return cls(magnet=magnet)
 
-        title_start = first_line_end + 2
-        title_finish_newline = message_text.find("\n", title_start)
-        if title_finish_newline == -1:
-            if magnet_start != -1 and title_start < magnet_start : # Убедимся, что magnet_start после title_start
-                title_finish = magnet_start
-            else:
-                title_finish = len(message_text)
-        else:
-            title_finish = title_finish_newline
+        year_match = YEAR_REGEX.search(title_string)
+        if not year_match:
+            # без года название и сезон определить надежно нельзя: берем всю строку как название
+            return cls(magnet=magnet, title=title_string)
 
-        title_string = message_text[title_start:title_finish].strip()
-
-        # Попробуем сначала найти год, так как он обычно является хорошим якорем
-        year_match = re.search(r'\[(\d{4})', title_string)
-        if year_match:
-            try:
-                parsed_year = int(year_match.group(1))
-            except ValueError:
-                parsed_year = None
-
-            parsed_titles = split_titles(title_string[:year_match.start()])
-            if parsed_titles:
-                parsed_title = parsed_titles[0]
-                parsed_alternative_title = choose_alternative_title(parsed_titles)
-        else:
-            # Если год не найден стандартным способом, просто берем всю строку как название
-            parsed_title = title_string
-
-
-        # --- Поиск информации о сезоне ПОСЛЕ основного парсинга ---
-        if parsed_year and title_string: # Искать сезон имеет смысл только если нашли год и есть строка заголовка
-            season_match_sXX = re.search(r'\bS(\d+)\b', title_string, re.IGNORECASE)
-            if season_match_sXX:
-                parsed_season = season_match_sXX.group(1)
-            # Добавим elif, чтобы не перезаписывать уже найденный сезон
-            elif not parsed_season:
-                season_match_word = re.search(
-                    r'(?:Сезон(?:ы)?|Season(?:s)?)\s*[:]?\s*([\d,\s-]+(?:\s*-\s*\d+)?)\b',
-                    title_string,
-                    re.IGNORECASE
-                )
-                if season_match_word:
-                    season_info = season_match_word.group(1).strip().rstrip(',.-')
-                    # Возьмем только первую цифру/диапазон, если их несколько через запятую
-                    parsed_season = season_info.split(',')[0].strip()
-
-
-            # Добавим elif
-            elif not parsed_season:
-                season_match_num_season = re.search(
-                    r'\b([\d,\s-]+(?:\s*-\s*\d+)?)\s+(?:сезон|сезона|сезоны)\b',
-                    title_string,
-                    re.IGNORECASE
-                )
-                if season_match_num_season:
-                    season_info = season_match_num_season.group(1).strip().rstrip(',.-')
-                    # Возьмем только первую цифру/диапазон
-                    parsed_season = season_info.split(',')[0].strip()
-
-            if not parsed_season:
-                # Ищем паттерн [XX из XX] или [XX из XX, ...]
-                # \s*(\d+)\s* - захватываем первое число (серии), разрешая пробелы вокруг
-                # \s+из\s+ - " из " с пробелами
-                # \1 - обратная ссылка на первое захваченное число (должно быть то же самое)
-                # \s*(?:\]|,|$) - после второго числа может быть пробел и закрывающая скобка,
-                #                  или запятая (если дальше идет еще что-то в этих скобках),
-                #                  или конец строки (менее вероятно, но для полноты)
-                # Мы используем re.IGNORECASE на всякий случай, хотя "из" обычно в нижнем регистре
-                episodes_match = re.search(r"\[\s*(\d+)\s+из\s+\1\s*(?:\]|,|$)", title_string, re.IGNORECASE)
-                if episodes_match:
-                    # Если такой паттерн найден и сезон до сих пор не определен,
-                    # считаем, что это первый сезон.
-                    parsed_season = "1"
-
-        # Возвращаем новый экземпляр класса с извлеченными данными
+        titles = split_titles(title_string[:year_match.start()])
         return cls(
-            magnet=parsed_magnet,
-            title=parsed_title,
-            alternative_title=parsed_alternative_title,
-            year=parsed_year,
-            season=parsed_season,
-            titles=parsed_titles
+            magnet=magnet,
+            title=titles[0] if titles else None,
+            alternative_title=choose_alternative_title(titles),
+            year=int(year_match.group(1)),
+            season=find_season(title_string),
+            titles=titles,
         )

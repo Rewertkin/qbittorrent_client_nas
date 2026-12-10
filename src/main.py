@@ -107,7 +107,9 @@ def submit(target: ReplyTarget, fn, *args):
     executor.submit(run_safely, target, fn, *args)
 
 
-@bot.message_handler(func=lambda message: True)  # Обрабатывает все текстовые сообщения
+# текст и посты с вложением: у пересланного поста с картинкой текст лежит в подписи (caption)
+@bot.message_handler(func=lambda message: True,
+                     content_types=['text', 'photo', 'video', 'document', 'animation'])
 def echo_all(message):
     target = ReplyTarget(message.chat.id, message.message_id)
     user_id = message.from_user.id
@@ -117,7 +119,7 @@ def echo_all(message):
         return
 
     # обработка в пуле потоков: обработчик Telegram сразу свободен для следующих сообщений
-    submit(target, process_message, target, message.text)
+    submit(target, process_message, target, message.text or message.caption or '')
 
 
 def process_message(target: ReplyTarget, text: str):

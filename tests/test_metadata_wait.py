@@ -311,3 +311,16 @@ def test_messages_are_processed_in_parallel():
                                      (21, "21 минуту"), (22, "22 минуты"), (60, "60 минут")])
 def test_minutes_text(n, text):
     assert main.minutes_text(n) == text
+
+
+
+def test_caption_of_media_post_is_processed():
+    """Пересланный пост с картинкой: текст лежит в caption"""
+    with patch.object(main, "bot", MagicMock()), patch.object(main, "executor", SyncExecutor()), \
+            patch.object(main, "WHITELIST", [USER_ID]), patch.object(main, "process_message") as process:
+        message = MagicMock()
+        message.from_user.id = USER_ID
+        message.text = None
+        message.caption = TEXT
+        main.echo_all(message)
+    assert process.call_args.args[1] == TEXT
